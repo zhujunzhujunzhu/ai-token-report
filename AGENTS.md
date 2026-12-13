@@ -327,24 +327,29 @@ bun run reconcile:bill -- --portal-db <库路径|mysql://…> --bill <账单.csv
   `sessionTelemetry` 服务。装插件必须在 profile 里
   `- id: session-telemetry-otel` + `disabled: true`，
   否则 DSH 启动直接失败（报 service already registered）。
-- **🚨 插件的 `peerDependencies` 是「兼容窗口」，不是「同版本」**（当前
-  `@deepseek-ai/dsh-{session,session-telemetry,agent}` = `>=0.1.7-rc.2 <0.3.0-0`）。
-  宿主启动时由 `dsh-app-boot` 的 `evaluatePluginCompatibility` 逐个 `@deepseek-ai/dsh*`
-  peer 做 `semver.satisfies(runtime, range, { includePrerelease: true })`，
-  **任一不满足就跳过整个 bundle**（`@deepseek-ai/cordis` 不参与这个判定）——
-  表现是「面板不见了 + 一条也不上报」，启动日志只有一行
-  `skipping profile bundle …`，**不是报错**。所以钉死精确版本会在每次 DSH 升版时
-  把全队变成静默不采集。
+- **🚨 插件的版本闸门是 `engines.dsh`，只有下界**（1.1.0 起：`>=0.1.7-rc.2`，
+  **没有上界**）。宿主由 `dsh-app-boot` 的 `evaluatePluginCompatibility` 判定，
+  **存在 `engines.dsh` 时它单独决定，`peerDependencies` 全部被忽略**
+  （`@deepseek-ai/cordis` 本来就不参与）。1.0.0 及更早用的是 peer 窗口
+  `>=0.1.7-rc.2 <0.3.0-0`：**任一 peer 不满足就跳过整个 bundle** ——
+  表现是「面板不见了 + 一条也不上报」，启动日志只有一行 `skipping profile bundle …`，
+  **不是报错**。0.3.0 一发布就把全队变成静默不采集，正是那次上界的代价。
+  - 兼容性现在靠**运行时能力探测**，不再靠版本号猜：
+    工具三路（`ctx.tools.register` → `ctx.inject(['tools'])` 等就绪 → 反射式
+    `tokenReportTools` 包）；`connection` / `logger` 缺失时安静降级。
+    ⚠️ 因此**不要**把 `tools` 写进插件 `inject` —— headless / 早期宿主没有它，
+    写进去等于整插件不激活。
   - 范围有**两份真源**（`packages/dsh-plugin/package.json` 与
-    `scripts/build-npm.ts` 的发布清单），由 `verify:npm:plugin` 的两条断言钉住：
-    两份必须一致；且用**宿主自己那个函数**逐个代际打分 —— 已实测的代际必须被接受、
-    未验证的代际（`0.1.6-alpha.2` / `0.3.0-rc.1`）必须被拒，上下界都要钉。
-  - 放开范围前必须自己复验这两条实测结论（0.1.7-rc.2 → 0.2.0-rc.2 已复核）：
-    ① `@deepseek-ai/dsh-session-telemetry` 的导出/`SessionTelemetryCoordinator`
-    签名**只是纯增量**（多一个可选 `sourceEvent`）；② `dsh-session-format*` 全树
-    实现文件**逐字节相同**（即落盘日志格式没变，`core` 的 scanner 口径不受影响）。
-    复验办法：把新版宿主 `npm install` 到临时目录，用 `ATR_DSH_MODULES` 指向它跑
-    `verify:npm:plugin` 与 `verify-profile-boot.ts`。
+    `scripts/build-npm.ts` 的发布清单），由 `verify:npm:plugin` 两条断言钉住：
+    两份必须一致；且用**宿主自己那个函数**逐个代际打分 ——
+    已实测的代际（`0.1.7-rc.2` / `0.2.0-rc.2` / `0.3.0-rc.1`）必须被接受、
+    **未来代际（`0.3.9` / `0.4.0` / `1.0.0`）也必须被接受**、
+    下界之外（`0.1.6-alpha.2`）必须被拒。
+  - 复验办法：把新版宿主装到可被真 Node 解析的目录，用 `ATR_DSH_MODULES` 指向它跑
+    `verify:npm:plugin`；Desktop 版宿主在 `app.asar` 里真 Node 解析不到，
+    就用 `ELECTRON_RUN_AS_NODE=1` + `DSH_NODE_EXECUTABLE` 直接 import
+    `@deepseek-ai/dsh-app-boot` 调 `evaluatePluginCompatibility`（宿主自己打分）。
+  - 加新能力时同样只做**探测 + 降级**，不新增 `@deepseek-ai/dsh*` 的版本判定。
 - **🚨 浏览器半只能 `require` DSH 预置的 9 个模块**（react / react-dom /
   cordis / client-store / ui-slots / ui-primitives / ui-dockkit 这几个）。
   前端只预置这一张表，越界会在**物化阶段**抛错，表现为「插件没起来」。
@@ -1036,7 +1041,6 @@ bun test && bun run typecheck
 两者都必须过（`bun test` 全绿 + 7 个包全部 exit 0）。
 typecheck 是契约漂移的主要拦截点 ——
 前后端字段对不上时它会直接编译失败，而不是等运行时看到空图表。
-
 
 
 

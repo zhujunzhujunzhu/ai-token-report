@@ -284,9 +284,12 @@ try {
       isBun: typeof Bun !== 'undefined',
       compatRuntime: runtime,
       compatAcceptsRuntime: accepts(runtime),
-      // 声称支持的每一代都要被接受；不支持的必须被拒绝（下界防 0.1.x 混装，上界防跨代）。
-      compatClaimed: ['0.1.7-rc.2', '0.2.0-rc.2'].map((v) => [v, accepts(v)]),
-      compatRejected: ['0.1.6-alpha.2', '0.3.0-rc.1'].map((v) => [v, accepts(v)]),
+      // 声称支持的每一代都要被接受（下界那一代 + 两代稳定版 + 当前 0.3.0-rc.1）。
+      compatClaimed: ['0.1.7-rc.2', '0.2.0-rc.2', '0.3.0-rc.1'].map((v) => [v, accepts(v)]),
+      // ★ 未来代际也必须被接受 —— 这就是「宿主升级不再静默跳过本插件」的断言。
+      compatFuture: ['0.3.9', '0.4.0', '1.0.0'].map((v) => [v, accepts(v)]),
+      // 下界之外仍必须被拒（0.1.5 那代的 telemetry 会嵌套旧 dsh-session）。
+      compatRejected: ['0.1.6-alpha.2'].map((v) => [v, accepts(v)]),
     }))
   `
   const run = Bun.spawnSync([nodeBin, '--input-type=module', '-e', probe], {
@@ -313,6 +316,7 @@ try {
     // ★ 这两条就是同事机器上「插件被跳过」的判据。缺了它们，
     //   peer 写错只会在**别人的机器上**以「面板不见了」的形式暴露。
     const claimed = (info['compatClaimed'] ?? []) as [string, boolean][]
+    const future = (info['compatFuture'] ?? []) as [string, boolean][]
     const rejected = (info['compatRejected'] ?? []) as [string, boolean][]
     check(
       `当前宿主 ${String(info['compatRuntime'])} 接受这份 peer 声明`,
@@ -320,13 +324,18 @@ try {
       info['compatAcceptsRuntime'] === true ? undefined : '宿主会以「incompatible / skipping profile bundle」跳过本插件',
     )
     check(
-      '声称支持的代际逐个被宿主判定为兼容（0.1.7-rc.2 / 0.2.0-rc.2）',
-      claimed.length === 2 && claimed.every(([, ok]) => ok === true),
+      '声称支持的代际逐个被宿主判定为兼容（0.1.7-rc.2 / 0.2.0-rc.2 / 0.3.0-rc.1）',
+      claimed.length === 3 && claimed.every(([, ok]) => ok === true),
       claimed.map(([v, ok]) => `${v}=${ok ? '兼容' : '被拒'}`).join(' '),
     )
     check(
-      '未验证的代际必须被拒（0.1.6-alpha.2 / 0.3.0-rc.1）—— 上下界都要钉住',
-      rejected.length === 2 && rejected.every(([, ok]) => ok === false),
+      '未来代际同样被接受（0.3.9 / 0.4.0 / 1.0.0）—— 宿主升级不再静默跳过本插件',
+      future.length === 3 && future.every(([, ok]) => ok === true),
+      future.map(([v, ok]) => `${v}=${ok ? '兼容' : '★被拒（有上界）'}`).join(' '),
+    )
+    check(
+      '下界之外的代际必须被拒（0.1.6-alpha.2）—— 下界仍要钉住',
+      rejected.length === 1 && rejected.every(([, ok]) => ok === false),
       rejected.map(([v, ok]) => `${v}=${ok ? '★被接受（范围过宽）' : '已拒'}`).join(' '),
     )
   }

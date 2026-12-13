@@ -30,14 +30,17 @@ dsh plugin --profile web add dsh-plugin-token-report@latest
 
 | 项 | 要求 |
 |---|---|
-| DSH 宿主 | **`0.1.7-rc.2` 或更高、`0.3.0` 之前**（本插件已在 `0.1.7-rc.2` 与 `0.2.0-rc.2` 上实测启动） |
-| 宿主模块 | 与宿主同代（`@deepseek-ai/cordis ~4.0.4`）。插件只吃宿主的**会话事件流**（`@deepseek-ai/dsh-session`）—— 0.9.0 起**不再依赖** `@deepseek-ai/dsh-session-telemetry` |
+| DSH 宿主 | **`0.1.7-rc.2` 或更高，不设上界**（已在 `0.1.7-rc.2`、`0.2.0-rc.2`、`0.3.0-rc.1` 上实测启动） |
+| 宿主模块 | 插件只吃宿主的**会话事件流**（`session/event` / `session/flush`）—— 0.9.0 起**不再依赖** `@deepseek-ai/dsh-session-telemetry`，也不再对任何 `@deepseek-ai/dsh-*` 包做版本判定 |
 | Node.js | **≥ 22.15.0** |
 | profile | 需要 `web` profile（界面面板与 `/api` 数据通道在那里；headless profile 下只有上报与工具） |
 
-> 上面那个版本窗口是**兼容窗口**，不是精确版本：宿主启动时逐个 peer 判定，**任一不满足就跳过整个
-> bundle** —— 现象是「面板不见了 + 一条也不上报」，启动日志只有一行 `skipping profile bundle …`，
-> **不是报错**。排查看下方「升级与常见问题」的排查表。
+> **1.1.0 起版本闸门只有下界**：声明写在 `engines.dsh`（`>=0.1.7-rc.2`），宿主存在它时
+> **单独**用它判定，不再逐个看 `peerDependencies`。所以 DSH 升级到 `0.3.x` / `0.4.x` / 更新
+> 都不会再让整个插件被跳过 —— 1.0.0 的上界 `<0.3.0-0` 曾让 0.3.0 一发布就全队静默停采。
+> 兼容性改由**运行时能力探测**承担：工具走 `ctx.tools`（0.3.0+）→ 等 `tools` 就绪 →
+> 反射式工具包（更早）；`connection` / `logger` 缺失时安静降级。
+> 真正不兼容时会以**报错或降级**出现，而不是一行 `skipping profile bundle …` 静默消失。
 
 ## 实际使用截图
 
@@ -205,9 +208,10 @@ node $desktopDsh --profile web --dump-config | Select-String token-report
 
 1. 🚨 **包名必须是发布名**：界面与命令行都按包名找包，`dsh-plugin-token-report`（**不是**仓内历史名 `@ai-token-report/dsh-plugin`）。名字写错在界面里表现为「所有注册表都没有这个名字」，在命令行里是 `cannot resolve profile bundle …`。
 2. 🚨 **包必须带组合包 patch（`cordis.patch.yml`）**：官方插件管理器安装前会问清 spec 指向什么，**没有声明组合包的包当场被拒**，原话是「这个包没有声明组合包，无法作为插件安装」。本包自 `0.9.0` 起带这个文件，发布产物里那份的 `name` 是发布名。
-3. 🚨 **版本窗口**：当前 `peerDependencies` 是 `>=0.1.7-rc.2 <0.3.0-0`，**放宽后的窗口从 `0.7.0` 起就在 npm 上**（`0.6.0` 及更早那一版钉的是精确 `0.1.7-rc.2`）。宿主启动时由 `dsh-app-boot` 的 `evaluatePluginCompatibility` 逐个 peer 做 `semver.satisfies(runtime, range, { includePrerelease: true })`，**任一不满足就跳过整个 bundle** —— 日志只有一行 `skipping profile bundle …`，表现是「面板不见了 + 一条也不上报」，**不是报错**。所以：
-   - Desktop 自带的 `0.1.7-rc.2`（以及 `0.2.x`）都在窗口内，**装 `@latest` 即可，不需要为了拿放宽窗口去手工打 tarball**（tarball 只在「装未发布版本」时才用得上）。
-   - 反过来，Desktop 升到 `0.3.0` 及以后会被跳过。那时要么等插件放宽并复验，要么用宿主自己的 `allow-version … --accept-risk` 强制放行（**自担风险，不等于已验证**）。
+3. 🚨 **版本闸门只有下界**（1.1.0 起）：声明写在 `engines.dsh: ">=0.1.7-rc.2"`。宿主由 `dsh-app-boot` 的 `evaluatePluginCompatibility` 判定，**存在 `engines.dsh` 时它单独决定、`peerDependencies` 全部不参与**；1.0.0 及更早用的是 peer 窗口 `>=0.1.7-rc.2 <0.3.0-0`，**任一 peer 不满足就跳过整个 bundle** —— 日志只有一行 `skipping profile bundle …`，表现是「面板不见了 + 一条也不上报」，**不是报错**。所以：
+   - Desktop 自带的 `0.1.7-rc.2`、`0.2.x`、`0.3.0-rc.1` 以及**将来的宿主版本**都照常加载，装 `@latest` 即可。
+   - 只排除更早的 `0.1.5` / `0.1.6` 那两代（它们的 telemetry 会嵌套一套旧 `dsh-session`，判定口径不可信）。真要在那两代上跑，用宿主自己的 `allow-version … --accept-risk` 强制放行（**自担风险，不等于已验证**）。
+   - 升级宿主后如果工具/面板真的不对，先看 `token_usage_diagnostics` 与宿主日志：新宿主少了哪个能力，插件会**降级并告警**，不会静默消失。
 4. 🚨 **升级 = 先卸载再装新版；不要只手改 `package.json`**：界面里没有版本选择器（也不提供自动更新），命令行 `add` 同 version 也换不了版本。另外**一旦 Desktop 的 generation 迁移成功**，插件会被搬进不可变的 `.generations/live/<...>`，那时只有重新 `add` 才换得了版本（`plugin remove` 会走 Desktop 的 generation 下线流程）。
 
 > **不要把仓内源码目录装进 Desktop**：发布包是**构建产物**（`index.js` / `client.js`），而仓内目录要先 `bun run --filter dsh-plugin-token-report build`、且依赖写的是 `workspace:*`（指向两个从未发布的私有包）。宿主跑在 **Node** 上、也不会替你构建，所以桌面端只用发布包或 tarball；界面里那个「本地绝对路径 / 压缩包」入口同样指的是**已构建好的发布产物**。
@@ -426,6 +430,7 @@ DSH 升级会保留旧格式日志作为备份；同一会话存在多个规范�
 
 | 版本 | 使用者能感知的变动 |
 |---|---|
+| **1.1.0** | ★ **版本闸门只剩下限**：`peerDependencies` 换成 `engines.dsh: ">=0.1.7-rc.2"`，**上界取消** —— DSH 升到 `0.3.0-rc.1`（以及之后任何版本）都不再让整个 bundle 被跳过。★ **工具注册补上 0.3.0 的新形态**：`ctx.tools.register(...)` 优先，等 `tools` 就绪次之，反射式工具包 `tokenReportTools` 兜底（0.2.x 及更早）—— 旧写法在 0.3.0 上是「不报错、工具也不出现」。另：`ctx.logger` 缺失时不再抛 `TypeError`（0.3.0 Desktop 组合里没有 `cordis-plugin-logger`） |
 | **1.0.0** | ★ **新增「来源筛选」**：面板工具栏（「自定义」右边）多一个下拉，默认**「全部来源」**（请求与以前**逐字节相同**），选中一个客户端之后整块面板只算它；`token_usage` 工具多了 `source` 参数、`ctx.tokenReport` 的查询多了 `sources`（同一语义，见「按来源筛选」）。未注册 / 写错的来源名**当场报错并列出本机已注册清单**，绝不静默变回「全部来源」。★ 同时修掉一个**只在库不可用时才出现**的老问题：**直扫降级路径忽略了来源筛选**（筛了一个来源却拿到全部来源的数字，且不报错）。另外补上**桌面端界面安装**（侧栏「插件」→「添加插件」） |
 | 0.9.0 | ★ **不再与官方 OTel 后端互斥**：插件不再注册 `sessionTelemetry` 服务（改订阅宿主会话事件流），装了它不必再停用 `session-telemetry-otel`；`cordis.patch.yml` 里那两行可以删掉。包名与发布名统一为 `dsh-plugin-token-report`（旧仓内名 `@ai-token-report/dsh-plugin` 仍会被修复工具清理）。peer 去掉 `@deepseek-ai/dsh-session-telemetry` |
 | 0.8.0 | ★ **统计与上报范围都改成「本机全部已注册来源」**（Codex / Claude Code / Trae / WorkBuddy 缺省就一起算、也一起报）；面板里可改「会话日志根」（保存即生效）；README 补齐 DSH Desktop 的安装步骤。旧的 `extraSources` 配置项**已废弃**（写了会在启动日志里告警） |
@@ -495,7 +500,8 @@ node "$env:USERPROFILE/.dsh/profiles/web/node_modules/dsh-plugin-token-report/re
 | 现象 | 处理 |
 |---|---|
 | 启动报 `service "sessionTelemetry" has been registered at <…>` | 只可能出自 **0.8.x 及更早**的版本（它要独占那个服务名，与官方 OTel 互斥） | 升级到 0.9.0+ 即可共存；暂时不能升级时，在 profile 的 `cordis.patch.yml` 里写 `- id: session-telemetry-otel` + `disabled: true` |
-| 面板不见了，且一条也不上报（启动日志只有 `skipping profile bundle …`） | 宿主版本落在**兼容窗口**之外 —— 见上方「环境要求」。这一行不是报错，是整个 bundle 被跳过了 |
+| 面板不见了，且一条也不上报（启动日志只有 `skipping profile bundle …`） | 只可能出自 **1.0.0 及更早**（peer 窗口 `<0.3.0-0` 把 0.3.0 及以后全挡住）—— 升级到 1.1.0+ 即可。1.1.0 起 `engines.dsh` 只有下界，宿主升级不会再跳过它 |
+| 插件装上了，但对话里没有 `token_usage` 工具 | 宿主工具注册表形态不同：0.3.0+ 走 `ctx.tools.register`，更早走反射式工具包；两条都失败说明该组合既没有 `tools` 也不认 `*Tools` 服务。看启动日志里 `token-report:` 开头的告警 |
 | 没有用量入口 | 确认安装在 `web` profile、bundle 数组包含发布包名，并已重启；`features.ui` 不能关闭 |
 | 桌面端（DSH Desktop）装不上 | 界面里「插件」→「添加插件」→ 填 `dsh-plugin-token-report`（**包名必须是发布名**、且包要带组合包 patch）；装完点「立即启用」再重启。排障与 headless 走「在 DSH Desktop（桌面端）上安装」里的命令行步骤 |
 | 401 / 未通过宿主鉴权 | 使用本次 DSH 启动时打印的完整地址重新打开 |
@@ -779,7 +785,7 @@ node "$env:USERPROFILE/.dsh/profiles/web/node_modules/dsh-plugin-token-report/re
 
 - **`appKey`**：管理员发放的上报凭证。没有它插件**不会上报**（这是合规底线）。
 - **`endpoint` 可达**：默认指向本仓部门服务端。
-- **宿主会话事件流**：`session/event` / `session/flush` 的形状必须与宿主同代（`@deepseek-ai/dsh-session` `>=0.1.7-rc.2 <0.3.0-0`；已在 `0.1.7-rc.2` 与 `0.2.0-rc.2` 上实测）。
+- **宿主会话事件流**：`session/event` / `session/flush` 的形状必须与宿主同代（`engines.dsh: ">=0.1.7-rc.2"`，只有下界；已在 `0.1.7-rc.2`、`0.2.0-rc.2`、`0.3.0-rc.1` 上实测）。
 
 > ★ **与官方 OTel 后端不再互斥**（0.9.0 起）：本插件**不注册** `sessionTelemetry`
 > 服务（cordis 同名服务只能注册一个，而官方 `session-telemetry-otel` 永远占着它 ——
@@ -1527,7 +1533,7 @@ bun run packages/dsh-plugin/verify/repro-boot-failure.ts    # 复现激活失败
 | `service "sessionTelemetry" has been registered at <OpenTelemetrySessionBackend>` | 只可能出自 **0.8.x 及更早**（那一版要独占 telemetry 服务名） | 升级到 0.9.0+ 即可与官方 OTel 共存；否则按 §2.3 ④ 关掉官方后端 |
 | `ERR_UNKNOWN_BUILTIN_MODULE: bun:sqlite` | 构建时把 `@ai-token-report/*` external 出去了，或 bundler 把 `bun:sqlite` 提到顶层 | 见 §2.2 的构建命令 |
 | `ERR_UNSUPPORTED_ESM_URL_SCHEME` | `file:` 依赖写成了 Windows 路径 | 用 `file:D:/...` 正斜杠形式 |
-| `skipping profile bundle "dsh-plugin-token-report": … is incompatible with dsh <版本>: peerDependencies {…}` | 插件声明的 `peerDependencies` 与当前 DSH **不同代**。判定由宿主 `dsh-app-boot` 的 `evaluatePluginCompatibility` 做（`semver.satisfies(runtime, range, { includePrerelease: true })`），只检查 `@deepseek-ai/dsh` / `@deepseek-ai/dsh-*` 这些 peer，`@deepseek-ai/cordis` 不参与 | ① **首选**：升级插件到 `>=0.7.0` —— peer 写作 `>=0.1.7-rc.2 <0.3.0-0`，同时接受 `0.1.7-rc.2` 与 `0.2.x`（`0.6.0` 及更早钉的是精确 `0.1.7-rc.2`）；② 若你跑的是 `0.3` 及以后，等插件的下个版本（届时需重新验证宿主 API）；③ 明知风险仍要强跑：按提示 `dsh plugin allow-version dsh-plugin-token-report@<版本> --dsh-version <版本> --accept-risk`。**②③ 都不是「已验证」** —— 插件会被跳过时，DSH 仍能正常启动，只是没有用量面板与上报 |
+| `skipping profile bundle "dsh-plugin-token-report": … is incompatible with dsh <版本>: peerDependencies {…}` | 插件的**版本声明**拒绝了当前 DSH。判定由宿主 `dsh-app-boot` 的 `evaluatePluginCompatibility` 做：**有 `engines.dsh` 就只看它**，否则逐个检查 `@deepseek-ai/dsh*` peer（`@deepseek-ai/cordis` 不参与） | ① **首选**：升级插件到 `>=1.1.0` —— 声明是 `engines.dsh: ">=0.1.7-rc.2"`（只有下界），`0.3.x` 及以后都接受；② 若还在 `0.1.6` 或更早的宿主上，只能 `dsh plugin allow-version dsh-plugin-token-report@<版本> --dsh-version <版本> --accept-risk` 强跑，**那不等于已验证**；③ 插件被跳过时 DSH 仍能正常启动，只是没有用量面板与上报 |
 
 ### 9.2 运行期
 

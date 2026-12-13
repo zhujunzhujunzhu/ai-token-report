@@ -274,12 +274,15 @@ export function apply(
 ): { status: PluginStatus; backend: TokenReportCapture | null } {
   const merged = withSavedConnection(rawConfig)
   const config = resolveConfig(merged)
+  // ⚠️ 日志是诊断手段，不能反过来成为崩溃原因：0.3.0-rc.1 的 Desktop 组合里
+  //   没有 `cordis-plugin-logger`，`ctx.logger` 可能是 undefined。
+  const log = safeLogger(ctx.logger)
 
   // 配置问题要在启动时说清楚，但**不能**因此让 DSH 起不来。
   // ⚠️ 必须把 raw 一起传进去：`EffectiveConfig` 里的非法值已经被抹平，
   //   光看它分不出「没配」与「配错了」（见 validateConfig 的注释）。
   for (const problem of validateConfig(config, merged)) {
-    ctx.logger.warn(`token-report: ${problem}`)
+    log.warn(`token-report: ${problem}`)
   }
 
   const resolver = buildResolver(config)
@@ -298,10 +301,7 @@ export function apply(
   //   改掉，改完必须在同一个进程里立刻按新根取数（见 `buildStatsContext`）。
   const runtime = new ReportRuntime<TokenReportCapture>(
     {
-      logger: {
-        info: (message) => ctx.logger.info(message),
-        warn: (message) => ctx.logger.warn(message),
-      },
+      logger: log,
       // ⚠️ 传**原始**配置而不是 merged：运行时自己每次现读磁盘上的已保存连接，
       //   否则保存完再 refresh 会拿着旧快照覆盖新值。
       raw: rawConfig,
@@ -318,14 +318,14 @@ export function apply(
   if (status.reportingEnabled && identityState.ready) {
     backend = runtime.start(config, identityState.identity)
     if (backend !== null && backend.reporterStats.outbox.droppedBatches > 0) {
-      ctx.logger.warn(
+      log.warn(
         `token-report: outbox 超过上限，已丢弃 ${backend.reporterStats.outbox.droppedBatches} 批最旧数据`,
       )
     }
   } else {
     // ★ 未署名 / 未配凭证 → 不注册上报后端，只提示一次。
     //   这是「未填写前不采集」约定的落点。
-    resolver.warnOnce((message) => ctx.logger.warn(message))
+    resolver.warnOnce((message) => log.warn(message))
   }
 
   // ── ② 统计工具 ────────────────────────────────────────────────────
@@ -378,7 +378,7 @@ export function apply(
       reportsFetch: createReportsHandler(runtime),
     })
     if (status.uiRoute === 'unavailable') {
-      ctx.logger.info(
+      log.info(
         'token-report: 宿主不提供 connection 服务（非 web profile），界面用量面板不可用；' +
           '上报与 token_usage 工具不受影响。',
       )
@@ -458,58 +458,240 @@ function buildResolver(config: EffectiveConfig): IdentityResolver {
   })
 }
 
+/**
+ * 宿主工具注册表的最小形状（DSH 0.3.0 起的 `ctx.tools`）。
+ *
+ * 与 `connection` 同样的思路：写成**结构化窄接口**而不是 import
+ * `@deepseek-ai/dsh-tools` —— 插件不该为了注册两个只读工具而新增一条
+ * 编译期依赖（那会让它在没有该服务的部署里直接起不来）。
+ */
+interface ToolsLike {
+  register(tool: Record<string, unknown>): unknown
+}
+
+/** 一个工具的中间形状：两种宿主形态都从这里派生。 */
+interface ToolSpec {
+  name: string
+  description: string
+  /** 参数声明：新宿主直接用（原始 JSON Schema 的属性表），旧宿主取其中的说明。 */
+  parameters: Record<string, { type: 'string' | 'number'; description: string }>
+  run(raw: Record<string, unknown>): Promise<string>
+}
+
 /** `apply()` 需要的宿主能力：后端能力 + cordis 的服务注册表。 */
 export interface ApplyContext extends BackendContext, UiHostContext {
-  /** cordis 的服务注册表。 */
+  /** cordis 的服务注册表（旧宿主注册工具与 `ctx.tokenReport` 都走它）。 */
   reflect: { provide(name: string, value: unknown): void }
+  /**
+   * 宿主工具注册表（DSH 0.3.0 起的 `ctx.tools`）。
+   *
+   * ⚠️ **不能写进插件 `inject`**：它是「有了就注册、没有就换旧路径」的可选能力，
+   *   写进 `inject` 会让插件在没有 `tools` 的组合（headless / 早期宿主）里永不激活。
+   */
+  tools?: ToolsLike
+}
+
+/**
+ * 把宿主的 logger 包成**永不抛错**的两条通道。
+ *
+ * ⚠️ DSH 0.3.0-rc.1 的 Desktop 组合里没有 `cordis-plugin-logger`，`ctx.logger`
+ *   因此可能是 `undefined`。本插件的日志只出现在「已经出问题」的路径上 ——
+ *   让它们再去抛一次 `TypeError` 只会把真正的原因盖掉。
+ */
+type LoggerLike = { info?(message: string): void; warn?(message: string): void }
+
+function safeLogger(logger: LoggerLike | undefined): {
+  info(message: string): void
+  warn(message: string): void
+} {
+  return {
+    info: (message) => {
+      try {
+        logger?.info?.(message)
+      } catch {
+        // 日志失败不影响功能
+      }
+    },
+    warn: (message) => {
+      try {
+        logger?.warn?.(message)
+      } catch {
+        // 同上
+      }
+    },
+  }
+}
+
+/** 两个工具本身（与宿主形态无关的一份声明）。 */
+function toolSpecs(
+  statsContext: StatsContext,
+  runtime: ReportRuntime<TokenReportCapture>,
+): ToolSpec[] {
+  return [
+    {
+      name: TOOL_NAME,
+      description:
+        '统计本机 AI token 用量（计费级，来自 provider 真实上报值）。' +
+        '可按周期、维度、模型过滤；返回计费总量、缓存命中率与分组排行。' +
+        '只读取本机会话日志，不产生任何上报。',
+      parameters: {
+        period: {
+          type: 'string',
+          description:
+            '具名周期：today | yesterday | week | lastweek | month | lastmonth | year | last7d | last30d（也接受中文：今天/本周/本月/最近7天）',
+        },
+        by: {
+          type: 'string',
+          description: `分组维度，逗号分隔：${TOOL_DIMENSIONS.join(' | ')}（默认 provider-model）`,
+        },
+        top: { type: 'number', description: '每个维度显示前 N 行（默认 30）' },
+        series: { type: 'string', description: '趋势粒度：day | hour（不给则不出趋势）' },
+        provider: { type: 'string', description: 'provider 子串过滤（如 dashscope）' },
+        model: { type: 'string', description: 'model 子串过滤（如 deepseek-v4.1-flash）' },
+        source: {
+          type: 'string',
+          description:
+            '来源筛选，逗号分隔：dsh | codex | claude-code | trae | trae-cn | workbuddy；all 或缺省 = 全部来源（本机装了什么就统计什么）',
+        },
+      },
+      run: (raw) => runTool(statsContext, raw),
+    },
+    {
+      name: `${TOOL_NAME}_diagnostics`,
+      description: '查看 token 上报链路的运行状态（已入队 / 已投递 / 待投递 / 最近错误）。',
+      parameters: {},
+      run: async () =>
+        // ★ 读的是**运行时**而不是启动时那个后端实例：用户随时可以改连接，
+        //   诊断必须回答「现在」的地址与计数，否则它回的是历史。
+        formatReporterDiagnostics(runtime),
+    },
+  ]
+}
+
+/**
+ * 新宿主的注册形态：`ctx.tools.register(ToolDefinition)`。
+ *
+ * `parameters` 在 `ToolSchema` 里就是**原始 JSON Schema**（不是 `defineTool` 的 DSL），
+ * 所以这里不必 import `@deepseek-ai/dsh-tools`；`output.render` 负责把规范值
+ * 转成模型可见的内容块（两个工具都只回一段文本）。
+ */
+function toolDefinitionOf(spec: ToolSpec): Record<string, unknown> {
+  return {
+    name: spec.name,
+    description: spec.description,
+    parameters: {
+      type: 'object',
+      properties: spec.parameters,
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args: unknown, value: unknown) => [
+        { type: 'text', text: typeof value === 'string' ? value : String(value ?? '') },
+      ],
+    },
+    async execute(args: unknown): Promise<string> {
+      return await spec.run((args ?? {}) as Record<string, unknown>)
+    },
+  };
+}
+
+/** 旧宿主的注册形态：反射式工具包（服务名 `tokenReportTools`）。 */
+function legacyToolPackage(specs: readonly ToolSpec[]): Record<string, unknown> {
+  const pkg: Record<string, unknown> = {}
+  for (const spec of specs) {
+    pkg[spec.name] = {
+      description: spec.description,
+      parameters: Object.fromEntries(
+        Object.entries(spec.parameters).map(([key, value]) => [key, value.description]),
+      ),
+      async run(raw: Record<string, unknown>): Promise<string> {
+        return await spec.run(raw ?? {})
+      },
+    }
+  }
+  return pkg
+}
+
+/** 能取到工具注册表的最小上下文（`ctx.tools` 或 `ctx.get('tools')`）。 */
+interface ToolsSource {
+  tools?: ToolsLike
+  get?(name: string): unknown
+}
+
+/** 取宿主的工具注册表：`ctx.tools` 优先，其次 `ctx.get('tools')`。 */
+function toolsOf(ctx: ToolsSource): ToolsLike | undefined {
+  // ⚠️ 先走 `ctx.get()`：cordis 里 `ctx.tools` 是**声明式**属性，没在插件的
+  //   `inject` 里声明就访问会抛 `cannot get property "tools" without inject`
+  //   —— 而这个插件刻意不把 `tools` 写进 `inject`（headless / 早期宿主没有它）。
+  const late = ctx.get?.('tools') as ToolsLike | undefined
+  if (late !== undefined && typeof late.register === 'function') return late
+  try {
+    const direct = ctx.tools
+    if (direct !== undefined && typeof direct.register === 'function') return direct
+  } catch {
+    // 没声明 inject：只能靠 ctx.get / ctx.inject 那两条路径
+  }
+  return undefined
 }
 
 /**
  * 注册给 Agent 的统计工具。
  *
- * ⚠️ 用 `ctx.reflect.provide` 而不是某个具体的 tools 服务：本插件**不应该**
- *   为了注册一个只读工具而新增一条对 `dsh-tools` 的编译期依赖 ——
- *   那会让插件在没装该服务的部署里直接起不来。宿主没有对应能力时静默跳过。
+ * ## 为什么要三条路径
  *
- * @param backend - 已启用的上报后端；未启用时为 null，诊断工具据此说明原因。
- * @returns 是否真的注册成功。
+ * DSH 0.3.0 把「工具」从**反射式工具包**（服务名带 `Tools` 后缀，宿主扫描后
+ * 转成模型工具）改成了**注册表**（`ctx.tools.register(ToolDefinition)`）。
+ * 旧写法在新宿主上**不报错、也不生效** —— 表现是「插件装了，但模型看不到
+ * `token_usage`」。所以这里按宿主能力逐条降级：
+ *
+ * 1. `ctx.tools` 已就绪 → 直接注册（0.3.0+）；
+ * 2. 只有 `ctx.inject` → 等 `tools` 出现再注册（服务比插件晚就绪的 web 组合）；
+ * 3. 都没有 → 退回反射式工具包（0.2.x 及更早）。
+ *
+ * @returns 是否真的注册（或已安排注册）。
  */
 function registerTools(
   ctx: ApplyContext,
   statsContext: StatsContext,
   runtime: ReportRuntime<TokenReportCapture>,
 ): boolean {
+  const specs = toolSpecs(statsContext, runtime)
+
+  // ① 新宿主：工具注册表已经在手
+  const immediate = toolsOf(ctx)
+  if (immediate !== undefined) {
+    try {
+      for (const spec of specs) immediate.register(toolDefinitionOf(spec))
+      return true
+    } catch {
+      // 单个注册失败时继续试兼容路径，而不是把工具整体丢掉
+    }
+  }
+
+  // ② tools 比本插件晚就绪：等它出现再注册
+  if (typeof ctx.inject === 'function') {
+    try {
+      ctx.inject(['tools'], (injected) => {
+        const tools = toolsOf(injected)
+        if (tools === undefined) return
+        for (const spec of specs) {
+          try {
+            tools.register(toolDefinitionOf(spec))
+          } catch {
+            // 一个工具失败不该连累另一个
+          }
+        }
+      })
+      return true
+    } catch {
+      // 宿主没有可用的 inject：继续走旧路径
+    }
+  }
+
+  // ③ 旧宿主：反射式工具包
   try {
-    ctx.reflect.provide('tokenReportTools', {
-      [TOOL_NAME]: {
-        description:
-          '统计本机 AI token 用量（计费级，来自 provider 真实上报值）。' +
-          '可按周期、维度、模型过滤；返回计费总量、缓存命中率与分组排行。' +
-          '只读取本机会话日志，不产生任何上报。',
-        parameters: {
-          period: '具名周期：today | yesterday | week | lastweek | month | lastmonth | year | last7d | last30d（也接受中文：今天/本周/本月/最近7天）',
-          by: `分组维度，逗号分隔：${TOOL_DIMENSIONS.join(' | ')}（默认 provider-model）`,
-          top: '每个维度显示前 N 行（默认 30）',
-          series: '趋势粒度：day | hour（不给则不出趋势）',
-          provider: 'provider 子串过滤（如 dashscope）',
-          model: 'model 子串过滤（如 deepseek-v4.1-flash）',
-          source: '来源筛选，逗号分隔：dsh | codex | claude-code | trae | trae-cn | workbuddy；all 或缺省 = 全部来源（本机装了什么就统计什么）',
-        },
-        async run(raw: Record<string, unknown>): Promise<string> {
-          return runTool(statsContext, raw)
-        },
-      },
-      // 诊断入口：回答「我的数据发出去了没有」——没有它，采集链路的静默失败无法发现
-      [`${TOOL_NAME}_diagnostics`]: {
-        description: '查看 token 上报链路的运行状态（已入队 / 已投递 / 待投递 / 最近错误）。',
-        parameters: {},
-        async run(): Promise<string> {
-          // ★ 读的是**运行时**而不是启动时那个后端实例：用户随时可以改连接，
-          //   诊断必须回答「现在」的地址与计数，否则它回的是历史。
-          return formatReporterDiagnostics(runtime)
-        },
-      },
-    })
+    ctx.reflect.provide('tokenReportTools', legacyToolPackage(specs))
     return true
   } catch {
     // 宿主没有对应的注册点 → 不算错误，只是这个部署用不上工具
@@ -730,7 +912,7 @@ export default {
     if (!status.reportingEnabled) {
       const resolver = buildResolver(resolveConfig(config))
       const text = describeDisabled(status, resolver)
-      if (text) ctx.logger.warn(text)
+      if (text) safeLogger(ctx.logger).warn(text)
     }
   },
 }

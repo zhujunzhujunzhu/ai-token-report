@@ -77,10 +77,12 @@ node "<安装目录>\resources\app.asar.unpacked\node_modules\@deepseek-ai\dsh\l
 逐条步骤、核对命令、日志取证与回滚见 [`docs/桌面端安装交付清单.md`](./docs/桌面端安装交付清单.md)，
 插件自身的配置与排障见 [`packages/dsh-plugin/README.md`](./packages/dsh-plugin/README.md)。
 
-> 🚨 三件事必须同时成立，否则症状是「面板不见了、而且一条也不上报」，**不是报错**：
-> ① 官方 OTel 后端已 `disabled: true`（同一时刻只能有一个 `sessionTelemetry`）；
-> ② 装的是**发布包 / 构建产物**，不是仓内源码包（它的 `main` 指向 `src/index.ts`，Node 加载即失败）；
-> ③ 宿主的 `@deepseek-ai/dsh*` 落在插件的 peer 兼容窗口 `>=0.1.7-rc.2 <0.3.0-0` 内。
+> 🚨 两件事必须同时成立，否则症状是「面板不见了、而且一条也不上报」，**不是报错**：
+> ① 装的是**发布包 / 构建产物**，不是仓内源码包（它的 `main` 指向 `src/index.ts`，Node 加载即失败）；
+> ② 宿主版本 ≥ `0.1.7-rc.2`（1.1.0 起版本闸门只有下界，写在 `engines.dsh`，**没有上界** ——
+> `0.3.0-rc.1` 及之后的宿主都照常加载）。
+>
+> 0.9.0 起插件**不再注册** `sessionTelemetry`，所以官方 OTel 后端可以继续开着，不必再手工 `disabled: true`。
 
 ## 三条铁律
 

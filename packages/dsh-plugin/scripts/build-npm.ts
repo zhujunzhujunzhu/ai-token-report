@@ -189,6 +189,9 @@ const manifest = {
   engines: {
     node: '>=22.15.0',
     bun: '>=1.1.0',
+    // ★ 宿主要求**只有下界**：DSH 升级不再让整个插件被跳过。
+    //   见下方 peerDependencies 的说明。
+    dsh: '>=0.1.7-rc.2',
   },
   keywords: ['dsh', 'deepseek', 'token', 'usage', 'plugin', 'telemetry'],
   license: 'MIT',
@@ -201,32 +204,29 @@ const manifest = {
   // 运行时只需要 DSH 宿主自带的那几个 —— 它们由 profile 提供。
   // ⚠️ 一律不写 `dependencies`：`@ai-token-report/*` 已内联，
   //   写进去只会让同事装到指向未发布包的 404。
+  //
+  // ## 🚨 版本闸门：从「peer 窗口」改成「engines.dsh 只有下界」
+  //
+  // 1.0.0 及更早声明的是 `>=0.1.7-rc.2 <0.3.0-0`，宿主逐个 `@deepseek-ai/dsh*`
+  // peer 打分，**任一不满足就跳过整个 bundle**（日志只有一行
+  // `skipping profile bundle …`，表现是「面板不见了 + 一条也不上报」）。
+  // 结果是 0.3.0 一发布，全队静默停采 —— 而上界本来只是「没验证过」，
+  // 不是「验证过不能用」。
+  //
+  // 现在改成 `engines.dsh`（存在时它**单独**决定，peer 全部被忽略）：
+  // 只保留下界 0.1.7-rc.2（更早那代确实不兼容），**不设上界** ——
+  // 之后的宿主升级都照常加载。真正的兼容性由代码自己的**能力探测**承担：
+  //   · 工具：`ctx.tools`（0.3.0+）→ 等 `tools` 就绪 → 反射式工具包（更早）；
+  //   · connection / logger：`ctx.get` + 可选链，缺了什么就安静降级。
+  // 代价是「新宿主上万一真坏了」会以报错/降级出现，而不是被静默跳过 ——
+  // 这正是我们要的：静默跳过无法诊断。
+  //
+  // ⚠️ 这两处（本文件与 packages/dsh-plugin/package.json）必须一致，
+  //   由 verify/verify-npm-package.ts 的「发布清单 peer == 源码清单 peer」兜住。
+  //   `@deepseek-ai/cordis` 不参与 DSH 的兼容判定（规则只认 `@deepseek-ai/dsh*`），
+  //   留在这里只是元信息。
   peerDependencies: {
-    // DSH 的**会话事件形状**必须与宿主同代，**但不必同版本**。
-    // 实测 0.1.7-rc.2 → 0.2.0-rc.2：`dsh-session-format*` 全树 89 个实现文件
-    // 逐字节相同，`dsh-llm` 的 usage 类型文件也逐字节相同 —— 即落盘日志格式与
-    // `session/event` 的载荷都没变，折叠口径不受影响。
-    // 而 0.1.5 那代**不能**放进来：它的 telemetry 会嵌套一套旧 dsh-session，
-    // 读取 0.1.7 日志时会把合法的 system-prompt source 误判成缺少 plugin source。
-    // 所以下界钉在 0.1.7-rc.2，上界 `<0.3.0-0` 排除下一代的全部预发布
-    // （0.3.0-rc.1 之类必须重新验证后再放开）。
-    //
-    // ★ 0.9.0 起**去掉了 `@deepseek-ai/dsh-session-telemetry`**：本插件不再注册
-    //   `sessionTelemetry` 服务（那会与官方 OTel 后端互斥），改为自己订阅宿主
-    //   `session/event` / `session/flush`（见 `src/capture.ts`），因此对那个包
-    //   没有任何依赖 —— 保留这条 peer 会让市场卡片多显示一条并不存在的要求。
-    //   注意 `dsh-session` / `dsh-agent` 仍然**必须留着**：DSH 启动时靠
-    //   `@deepseek-ai/dsh*` 的 peer 决定要不要加载整个 bundle，
-    //   一条都不写等于放弃版本闸门（表现是「新宿主上静默半坏」而不是被跳过）。
-    // ⚠️ 这两处（本文件与 packages/dsh-plugin/package.json）必须一致，
-    //   由 verify/verify-npm-package.ts 的「发布清单 peer == 源码清单 peer」兜住。
-    '@deepseek-ai/cordis': '~4.0.4',
-    '@deepseek-ai/dsh-agent': '>=0.1.7-rc.2 <0.3.0-0',
-    '@deepseek-ai/dsh-session': '>=0.1.7-rc.2 <0.3.0-0',
-  },
-  peerDependenciesMeta: {
-    '@deepseek-ai/dsh-agent': { optional: true },
-    '@deepseek-ai/dsh-session': { optional: true },
+    '@deepseek-ai/cordis': '>=4.0.4',
   },
 }
 await writeFile(join(distDir, 'package.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8')

@@ -71,7 +71,14 @@ export interface HostSessionEvent {
  *   真实的 `Context` 结构上满足它。
  */
 export interface CaptureHost {
-  logger: { warn(message: string): void }
+  /**
+   * 宿主日志。
+   *
+   * ⚠️ 可选：DSH 0.3.0-rc.1 的 Desktop 组合没有 `cordis-plugin-logger`，
+   *   `ctx.logger` 可能是 `undefined`。下面的调用一律走可选链 ——
+   *   这类日志只出现在「已经失败」的路径上，不能再抛一次把原因盖掉。
+   */
+  logger?: { warn?(message: string): void }
   effect(callback: () => (() => void) | void): void
   on(event: string, listener: (...args: never[]) => unknown): () => void
 }
@@ -138,7 +145,7 @@ export function installCapture(ctx: CaptureHost, sink: CaptureSink): void {
         const record = ledgerRecordOf(session, event)
         if (record !== null) sink.emit(record)
       } catch (error) {
-        ctx.logger.warn(`token-report: 折叠会话事件失败（已跳过这一条）：${message(error)}`)
+        ctx.logger?.warn?.(`token-report: 折叠会话事件失败（已跳过这一条）：${message(error)}`)
       }
     }) as never)
 
@@ -147,7 +154,7 @@ export function installCapture(ctx: CaptureHost, sink: CaptureSink): void {
       try {
         sink.flush()
       } catch (error) {
-        ctx.logger.warn(`token-report: 冲刷上报队列失败（下一次周期会重试）：${message(error)}`)
+        ctx.logger?.warn?.(`token-report: 冲刷上报队列失败（下一次周期会重试）：${message(error)}`)
       }
     }) as never)
 
