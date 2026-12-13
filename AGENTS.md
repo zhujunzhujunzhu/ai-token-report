@@ -334,6 +334,12 @@ bun run reconcile:bill -- --portal-db <库路径|mysql://…> --bill <账单.csv
   `>=0.1.7-rc.2 <0.3.0-0`：**任一 peer 不满足就跳过整个 bundle** ——
   表现是「面板不见了 + 一条也不上报」，启动日志只有一行 `skipping profile bundle …`，
   **不是报错**。0.3.0 一发布就把全队变成静默不采集，正是那次上界的代价。
+  - ⚠️ **同一道下界还要再声明一条 optional peer**（`@deepseek-ai/dsh` =
+    `>=0.1.7-rc.2`）：`0.1.7-rc.2` 那代**根本不读 `engines.dsh`**，只认
+    `@deepseek-ai/dsh*` 的 peer —— 实测只写 `engines.dsh` 时，旧宿主会连
+    `0.1.6-alpha.2` 一起放行。两条都写，新宿主由 `engines` 决定、旧宿主由 peer
+    决定，两个代际才都守得住下界（`verify:npm:plugin` 的「下界之外必须被拒」
+    就是拿宿主自己的函数在两个代际上跑出来的）。
   - 兼容性现在靠**运行时能力探测**，不再靠版本号猜：
     工具三路（`ctx.tools.register` → `ctx.inject(['tools'])` 等就绪 → 反射式
     `tokenReportTools` 包）；`connection` / `logger` 缺失时安静降级。
@@ -1041,6 +1047,5 @@ bun test && bun run typecheck
 两者都必须过（`bun test` 全绿 + 7 个包全部 exit 0）。
 typecheck 是契约漂移的主要拦截点 ——
 前后端字段对不上时它会直接编译失败，而不是等运行时看到空图表。
-
 
 

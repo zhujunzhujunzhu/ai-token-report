@@ -227,6 +227,14 @@ const manifest = {
   //   留在这里只是元信息。
   peerDependencies: {
     '@deepseek-ai/cordis': '>=4.0.4',
+    // ★ 同一道下界再声明一份 peer：**给不认识 `engines.dsh` 的老宿主**用。
+    //   0.3.0 起 `engines.dsh` 单独决定、peer 被忽略；而 0.1.7-rc.2 那代只看
+    //   `@deepseek-ai/dsh*` 的 peer，根本不读 `engines`（实测：只写 engines.dsh
+    //   时它会连 0.1.6-alpha.2 一起放行）。两条都写，两个代际才都守得住下界。
+    '@deepseek-ai/dsh': '>=0.1.7-rc.2',
+  },
+  peerDependenciesMeta: {
+    '@deepseek-ai/dsh': { optional: true },
   },
 }
 await writeFile(join(distDir, 'package.json'), JSON.stringify(manifest, null, 2) + '\n', 'utf8')

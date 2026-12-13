@@ -41,6 +41,10 @@ dsh plugin --profile web add dsh-plugin-token-report@latest
 > 兼容性改由**运行时能力探测**承担：工具走 `ctx.tools`（0.3.0+）→ 等 `tools` 就绪 →
 > 反射式工具包（更早）；`connection` / `logger` 缺失时安静降级。
 > 真正不兼容时会以**报错或降级**出现，而不是一行 `skipping profile bundle …` 静默消失。
+>
+> 同一道下界还额外声明了一条 optional peer（`@deepseek-ai/dsh >=0.1.7-rc.2`）：
+> `0.1.7-rc.2` 那代不读 `engines.dsh`，只认 `@deepseek-ai/dsh*` 的 peer ——
+> 两条都写，旧宿主才不会把 `0.1.6` 那代一起放进来。
 
 ## 实际使用截图
 
