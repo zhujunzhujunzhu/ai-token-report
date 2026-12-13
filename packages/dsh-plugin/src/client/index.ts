@@ -157,8 +157,74 @@ export interface ClientDeps {
   configTimeoutMs?: number
 }
 
+/** `apply()` 实际使用的依赖：`fetch` 一定是可调用函数。 */
+export interface ResolvedClientDeps {
+  fetch: UsageStoreDeps['fetch']
+  configTimeoutMs: number
+}
+
+/**
+ * 归一化 `apply()` 的第二参数。
+ *
+ * ## 🚨 为什么不能直接把它当 `ClientDeps`
+ *
+ * DSH 装载客户端插件时调的是 `plugin.apply(ctx, config)`，第二个参数是
+ * **宿主同步下来的插件 config**（`WebBootEntry.config`，即 `SyncedConfigValues`），
+ * **不是**本插件自己的依赖注入。0.2.x 上它通常是 `undefined`，所以
+ * `deps.fetch ?? defaultFetch()` 一直工作；到了 0.3.0，一旦这个对象上带了一个
+ * 同名但非函数的 `fetch` 字段（或宿主把别的对象原样传下来），
+ * `fetch(...)` 就会抛 `t.fetch is not a function` —— 面板直接不工作。
+ *
+ * 所以这里**只认函数**，其余一律回退全局 `fetch`；`configTimeoutMs` 同理只认
+ * 有限正数。归一化时把非法值记下来，由 `apply()` 告警一次 —— 静默吞掉会让
+ * 「宿主到底传了什么」永远查不出来。
+ */
+export function normalizeClientDeps(raw: unknown): ResolvedClientDeps & { rejected: readonly string[] } {
+  const rejected: string[] = []
+  const source: Record<string, unknown> =
+    typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {}
+  if (raw !== undefined && raw !== null && typeof raw !== 'object') {
+    rejected.push(`第二参数类型是 ${typeof raw}`)
+  }
+
+  const candidate = source['fetch']
+  let fetchImpl: UsageStoreDeps['fetch']
+  if (typeof candidate === 'function') {
+    fetchImpl = candidate as UsageStoreDeps['fetch']
+  } else {
+    if (candidate !== undefined) rejected.push(`fetch 是 ${describeValue(candidate)}，不是函数`)
+    fetchImpl = defaultFetch()
+  }
+
+  const timeout = source['configTimeoutMs']
+  let configTimeoutMs = UI_CONFIG_TIMEOUT_MS
+  if (typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0) {
+    configTimeoutMs = timeout
+  } else if (timeout !== undefined) {
+    rejected.push(`configTimeoutMs 是 ${describeValue(timeout)}，不是正数`)
+  }
+
+  return { fetch: fetchImpl, configTimeoutMs, rejected }
+}
+
+/** 把非法值描述成一行可读文本（告警里要能看出宿主传了什么）。 */
+function describeValue(value: unknown): string {
+  if (value === null) return 'null'
+  if (Array.isArray(value)) return `数组(${value.length})`
+  if (typeof value === 'object') return `对象(${Object.keys(value as object).slice(0, 5).join(',')})`
+  return `${typeof value} ${JSON.stringify(value)}`
+}
+
 /** 浏览器半的入口。 */
-export async function apply(ctx: ClientContext, deps: ClientDeps = {}): Promise<void> {
+export async function apply(ctx: ClientContext, raw: unknown = {}): Promise<void> {
+  const deps = normalizeClientDeps(raw)
+  // ⚠️ 只在**真的被宿主覆盖成非函数**时告警：正常 `{}` / `undefined` 不该刷日志。
+  if (deps.rejected.length > 0) {
+    ctx.logger?.warn?.(
+      `token-report: 忽略宿主传入的非法依赖（${deps.rejected.join('；')}），已回退到全局 fetch`,
+    )
+  }
+
   // 两条取服务的路子都认：`ctx.slots` 是 cordis 的服务代理，
   // `ctx.get('slots')` 是老写法（已安装的第三方插件 dsh-git-rollback 用的就是它）。
   const slots = ctx.slots ?? (ctx.get?.('slots') as SlotsLike | undefined)
@@ -173,7 +239,7 @@ export async function apply(ctx: ClientContext, deps: ClientDeps = {}): Promise<
   // ⚠️ 但 store 与清理必须在 **await 之前**就绪：取配置期间 fiber 有可能被卸载
   //   （HMR 重新装载就是这么干的），先 await 再 `ctx.effect(...)` 会让那次卸载
   //   拿不到清理函数，把轮询定时器留在页面里。
-  const store = createUsageStore({ fetch: deps.fetch ?? defaultFetch() })
+  const store = createUsageStore({ fetch: deps.fetch })
   const teardownStyles = installStyles()
 
   // ★ 就地换位置用的两个句柄：已注册的挂载点、以及位置总线的退订函数。
@@ -243,9 +309,9 @@ function disposeSurfaces(disposers: readonly (() => void)[]): void {
  *   「读配置失败 → 面板不出现」是本项目最不可诊断的一类故障。
  *   回退值与宿主半 `installUiRoute()` 的缺省值**是同一个常量**。
  */
-async function loadPosition(ctx: ClientContext, deps: ClientDeps): Promise<UiPosition> {
-  const request = deps.fetch ?? defaultFetch()
-  const timeoutMs = deps.configTimeoutMs ?? UI_CONFIG_TIMEOUT_MS
+async function loadPosition(ctx: ClientContext, deps: ResolvedClientDeps): Promise<UiPosition> {
+  const request = deps.fetch
+  const timeoutMs = deps.configTimeoutMs
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
   try {
@@ -302,6 +368,26 @@ function registerSurface(
  * Host/Origin 栅栏 + 浏览器会话鉴权 —— 所以这里**不需要**（也**不应该**）
  * 自己塞任何凭证：插件的 `appKey` 是上报给部门服务端用的，与面板无关。
  */
+/**
+ * 从给定作用域取**可调用**的全局 `fetch`。
+ *
+ * ⚠️ 0.3.0 起客户端插件可能跑在脚本沙箱（Script Realm）里：那里只有
+ *   `ctx` / `React` / `host` / `styles` / `console`，**没有 `fetch`**。
+ *   这里给出能读懂的说明，而不是让上层只看到 `t.fetch is not a function`。
+ *
+ * 单独抽成函数（而不是内联在 `defaultFetch` 里）是为了**可测**：
+ * 传一个没有 `fetch` 的作用域就能覆盖沙箱路径，不必去改动真实全局。
+ */
+export function resolveGlobalFetch(scope: { fetch?: unknown } = globalThis): UsageStoreDeps['fetch'] {
+  const impl = scope?.fetch
+  if (typeof impl !== 'function') {
+    throw new Error(
+      '当前宿主环境没有全局 fetch（客户端插件可能运行在脚本沙箱里）—— 用量面板无法取数',
+    )
+  }
+  return impl as UsageStoreDeps['fetch']
+}
+
 function defaultFetch(): UsageStoreDeps['fetch'] {
-  return (input, init) => globalThis.fetch(input, init)
+  return (input, init) => resolveGlobalFetch(globalThis)(input, init)
 }

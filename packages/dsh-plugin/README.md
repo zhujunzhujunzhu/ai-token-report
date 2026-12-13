@@ -430,7 +430,7 @@ DSH 升级会保留旧格式日志作为备份；同一会话存在多个规范�
 
 | 版本 | 使用者能感知的变动 |
 |---|---|
-| **1.1.0** | ★ **版本闸门只剩下限**：`peerDependencies` 换成 `engines.dsh: ">=0.1.7-rc.2"`，**上界取消** —— DSH 升到 `0.3.0-rc.1`（以及之后任何版本）都不再让整个 bundle 被跳过。★ **工具注册补上 0.3.0 的新形态**：`ctx.tools.register(...)` 优先，等 `tools` 就绪次之，反射式工具包 `tokenReportTools` 兜底（0.2.x 及更早）—— 旧写法在 0.3.0 上是「不报错、工具也不出现」。另：`ctx.logger` 缺失时不再抛 `TypeError`（0.3.0 Desktop 组合里没有 `cordis-plugin-logger`） |
+| **1.1.0** | ★ **版本闸门只剩下限**：`peerDependencies` 换成 `engines.dsh: ">=0.1.7-rc.2"`，**上界取消** —— DSH 升到 `0.3.0-rc.1`（以及之后任何版本）都不再让整个 bundle 被跳过。★ **工具注册补上 0.3.0 的新形态**：`ctx.tools.register(...)` 优先，等 `tools` 就绪次之，反射式工具包 `tokenReportTools` 兜底（0.2.x 及更早）—— 旧写法在 0.3.0 上是「不报错、工具也不出现」。★ **浏览器半的 `apply()` 第二参数只当「线索」不当依赖**：宿主会把插件 config 作为第二参数传下来，旧实现把它当 `ClientDeps`，一旦带上非函数的 `fetch`，面板取数就抛 `t.fetch is not a function`（面板还挂着，只是永远不取数）—— 现在只认函数、其余回退全局 `fetch` 并告警一次。另：`ctx.logger` 缺失时不再抛 `TypeError`（0.3.0 Desktop 组合里没有 `cordis-plugin-logger`） |
 | **1.0.0** | ★ **新增「来源筛选」**：面板工具栏（「自定义」右边）多一个下拉，默认**「全部来源」**（请求与以前**逐字节相同**），选中一个客户端之后整块面板只算它；`token_usage` 工具多了 `source` 参数、`ctx.tokenReport` 的查询多了 `sources`（同一语义，见「按来源筛选」）。未注册 / 写错的来源名**当场报错并列出本机已注册清单**，绝不静默变回「全部来源」。★ 同时修掉一个**只在库不可用时才出现**的老问题：**直扫降级路径忽略了来源筛选**（筛了一个来源却拿到全部来源的数字，且不报错）。另外补上**桌面端界面安装**（侧栏「插件」→「添加插件」） |
 | 0.9.0 | ★ **不再与官方 OTel 后端互斥**：插件不再注册 `sessionTelemetry` 服务（改订阅宿主会话事件流），装了它不必再停用 `session-telemetry-otel`；`cordis.patch.yml` 里那两行可以删掉。包名与发布名统一为 `dsh-plugin-token-report`（旧仓内名 `@ai-token-report/dsh-plugin` 仍会被修复工具清理）。peer 去掉 `@deepseek-ai/dsh-session-telemetry` |
 | 0.8.0 | ★ **统计与上报范围都改成「本机全部已注册来源」**（Codex / Claude Code / Trae / WorkBuddy 缺省就一起算、也一起报）；面板里可改「会话日志根」（保存即生效）；README 补齐 DSH Desktop 的安装步骤。旧的 `extraSources` 配置项**已废弃**（写了会在启动日志里告警） |
@@ -502,6 +502,8 @@ node "$env:USERPROFILE/.dsh/profiles/web/node_modules/dsh-plugin-token-report/re
 | 启动报 `service "sessionTelemetry" has been registered at <…>` | 只可能出自 **0.8.x 及更早**的版本（它要独占那个服务名，与官方 OTel 互斥） | 升级到 0.9.0+ 即可共存；暂时不能升级时，在 profile 的 `cordis.patch.yml` 里写 `- id: session-telemetry-otel` + `disabled: true` |
 | 面板不见了，且一条也不上报（启动日志只有 `skipping profile bundle …`） | 只可能出自 **1.0.0 及更早**（peer 窗口 `<0.3.0-0` 把 0.3.0 及以后全挡住）—— 升级到 1.1.0+ 即可。1.1.0 起 `engines.dsh` 只有下界，宿主升级不会再跳过它 |
 | 插件装上了，但对话里没有 `token_usage` 工具 | 宿主工具注册表形态不同：0.3.0+ 走 `ctx.tools.register`，更早走反射式工具包；两条都失败说明该组合既没有 `tools` 也不认 `*Tools` 服务。看启动日志里 `token-report:` 开头的告警 |
+| 面板出来了，但取数报 `t.fetch is not a function`（或 `n.fetch is not a function`） | 宿主把插件 config 作为 `apply()` 的第二参数传下来，而那个对象上带了一个**非函数的 `fetch`**；旧实现把它当成取数依赖。1.1.0 起只认函数：回退全局 `fetch`，并在控制台告警「忽略宿主传入的非法依赖（fetch 是 …）」 |
+| 面板显示「当前宿主环境没有全局 fetch（客户端插件可能运行在脚本沙箱里）」 | 插件被装进了 **Script Realm** 沙箱：那里只有 `ctx` / `React` / `host` / `styles` / `console`，没有 `fetch`、`document`。此时面板无法取数 —— 需要宿主为它保留非隔离运行，或改用宿主提供的取数通道 |
 | 没有用量入口 | 确认安装在 `web` profile、bundle 数组包含发布包名，并已重启；`features.ui` 不能关闭 |
 | 桌面端（DSH Desktop）装不上 | 界面里「插件」→「添加插件」→ 填 `dsh-plugin-token-report`（**包名必须是发布名**、且包要带组合包 patch）；装完点「立即启用」再重启。排障与 headless 走「在 DSH Desktop（桌面端）上安装」里的命令行步骤 |
 | 401 / 未通过宿主鉴权 | 使用本次 DSH 启动时打印的完整地址重新打开 |
