@@ -27,6 +27,11 @@
  * 降级为直扫日志虽然慢（实测 15.7 秒），但**结果是正确的**，
  * 这远好过「打不开」。这与仓库既定的「解析失败要降级不要抛错」一致。
  *
+ * ★ 但「直扫」只留给**库真的打不开、或库里一条事件都没有**：
+ *   锁冲突、写失败、以及「重建时日志读取不完整」都只意味着**本次没刷成**，
+ *   库里的旧数据仍然可读 —— 那时继续读库并如实提示，比全量直扫好得多
+ *   （本机实测：重建失败 73 秒 + 随后直扫 831 MB，面板卡两分钟，而数还是旧数）。
+ *
  * ## 新鲜度：ingest 前置
  *
  * 每次取数前先跑一次增量 `ingest()`。热态下 L1 让所有文件零解压跳过，
@@ -66,7 +71,7 @@ import { registeredSources } from '../sources/registry.js'
 import type { SourceRoot } from '../sources/types.js'
 import { ingestPlainSources } from './ingest-plain.js'
 import type { ScanDiagnostics, TokenCounts, UsageRecord } from '../types.js'
-import { ingest, openDatabaseForIngest, readWatermarks } from './ingest.js'
+import { ingest, isRebuildIncompleteError, openDatabaseForIngest, readWatermarks } from './ingest.js'
 import { projectResolverFromRules } from './project-alias.js'
 import type { LocalProjectAliasRule } from './local-project-alias.js'
 import {
@@ -398,8 +403,11 @@ export class StatsSession {
  * 打开统计会话。
  *
  * 默认走 SQL：先增量 ingest（保证新鲜），再查库。
- * 库**真的不可用**（打不开 / 损坏 / 版本不符）时降级为直扫日志，
+ * 库**真的不可用**（打不开 / 文件损坏到读不出表）时降级为直扫日志，
  * 并把原因带在 `degradedReason` 上 —— 静默降级会让人以为「库没生效」，带上原因才能排查。
+ *
+ * ★ 「本次没刷成」**不算**库不可用：库被占用、写失败、重建时日志读取不完整，
+ *   一律继续读库里的旧数据 + 如实说明原因（见下方 `refresh.failure` 分支）。
  *
  * ## 🚨 两条「不要把慢路径放大」的护栏（本地页切时间窗卡死的根因）
  *
@@ -570,10 +578,13 @@ export async function openStats(opts: OpenStatsOptions): Promise<StatsSession> {
         ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
       })
       if (refresh.failure !== undefined) {
-        // 库被占用 ⇒ 读上一次入库的结果（**绝不**为此直扫几 GB 日志）。
-        // 唯一例外：库里一条事件都没有（另一个进程正在冷建库），此时只有直扫才拿得到数。
-        const usable = refresh.locked === true && hasAnyEvent(db)
-        if (!usable) {
+        // ★ 只要库里已经有事件，本次刷新失败就**继续读库**（数据是上一次入库的结果）。
+        //   重建失败（日志损坏）、库被占用、写失败都属于「本次没刷成」——
+        //   库本身仍然可读。原来只给「库被占用」开了这条路，重建失败会降级直扫：
+        //   本机实测一次 73 秒的重建失败 + 一次 831 MB 全量直扫，面板卡两分钟，
+        //   而数还只是旧数。只有「库里一条事件都没有」才直扫（另一个进程正在
+        //   冷建库时，只有直扫才拿得到数）。
+        if (!hasAnyEvent(db)) {
           db.close()
           return scanPath(`本地库不可用，已降级为直扫日志：${refresh.failure}`)
         }
@@ -606,7 +617,11 @@ export async function openStats(opts: OpenStatsOptions): Promise<StatsSession> {
         ? {
           // ★ 这是一条**诚实性**要求：数还是库里的旧数，但必须说清「本次没刷成」。
           //   静默给出旧数据会让人以为「日志里就是这些」，而差的是最近这一小段。
-          degradedReason: `本地库暂时不可写（${refresh.failure}），本次显示的是上一次入库的结果`,
+          //   「重建失败」与「库被占用/写失败」分开措辞：前者是日志侧问题，
+          //   后者的原因通常是另一个写入者 —— 两种都不是「库坏了」。
+          degradedReason: refresh.rebuild === true
+            ? `本地库本次未能重建（${refresh.failure}），本次显示的是上一次入库的结果`
+            : `本地库暂时不可写（${refresh.failure}），本次显示的是上一次入库的结果`,
         }
         : {}),
       ...window,
@@ -647,6 +662,13 @@ interface RefreshOutcome {
   failure?: string
   /** true = 库正被别的写入者占用（数据仍可读，只是可能比日志旧一点）。 */
   locked?: boolean
+  /**
+   * true = 失败来自「重建时日志读取不完整」（日志侧问题，库本身可读）。
+   *
+   * 与 `locked` 一样**不是**「库不可用」：数还是库里的旧数，必须如实说明
+   * 「本次没刷新」，但绝不能因此改走全量直扫。
+   */
+  rebuild?: boolean
 }
 
 /** 一次「直扫日志」的结果（并发请求共享，避免多份 20~30 秒的扫描同时跑）。 */
@@ -660,6 +682,43 @@ interface ScanOutcome {
 const refreshFlights = new Map<string, Promise<RefreshOutcome>>()
 /** 直扫的单飞表：键 = 根 + 时间窗 + 筛选。 */
 const scanFlights = new Map<string, Promise<ScanOutcome>>()
+
+/**
+ * 重建失败后的重试冷却。
+ *
+ * 重建是**全量重扫**：本机实测 1352 个日志文件 / 831 MB 约 73 秒。失败原因通常是
+ * 某个日志文件永久损坏（中间/尾部坏帧），它不会在一次轮询间隔内自己变好。
+ * 没有冷却时，面板每次轮询（一次取数还会发 3 个并发请求）都要先白等一轮全量扫描，
+ * 表现就是「页面一直转圈、永远读不出来」—— 而库本身一直可读。
+ *
+ * 冷却期后自动重试：使用者修好日志、或新会话文件补齐后无需重启即可恢复，
+ * 所以刻意不做成「永久禁用重建」。
+ */
+const REBUILD_RETRY_COOLDOWN_MS = 5 * 60_000
+
+/** 重建失败的冷却表：键 = 库 + 日志根（**不含** changedFiles —— 重建是全量的）。 */
+const rebuildCooldowns = new Map<string, { failure: string; at: number }>()
+
+/** 冷却表的键。与刷新单飞的键同源，但刻意不含「只扫这些变更文件」。 */
+function rebuildCooldownKey(input: {
+  dbPath: string
+  dshRoots: readonly string[]
+  plainRoots: readonly SourceRoot[]
+}): string {
+  return [
+    'rebuild',
+    input.dbPath,
+    [...input.dshRoots].sort().join('|'),
+    input.plainRoots.map((root) => `${root.source}:${root.path}`).sort().join('|'),
+  ].join('\u0000')
+}
+
+/** 清掉过期冷却项（进程可能见过很多临时库路径，别让它无界增长）。 */
+function pruneRebuildCooldowns(now: number): void {
+  for (const [key, entry] of rebuildCooldowns) {
+    if (now - entry.at >= REBUILD_RETRY_COOLDOWN_MS) rebuildCooldowns.delete(key)
+  }
+}
 
 /**
  * 单飞：键相同的调用共享同一个 Promise，跑完即从表里摘掉（下次重新跑）。
@@ -681,8 +740,12 @@ function singleFlight<T>(table: Map<string, Promise<T>>, key: string, run: () =>
 /**
  * 跑一轮增量入库（DSH 分帧 + 纯文本两路），并发请求共享同一份。
  *
- * 🚨 失败**不抛错**而是返回原因：调用方要靠 `locked` 区分
- *   「库被占用（可读旧数据）」与「库真的坏了（只能直扫）」。
+ * 🚨 失败**不抛错**而是返回原因：调用方要靠 `locked` / `rebuild` 区分
+ *   「库被占用（可读旧数据）」「重建时日志读取不完整（库仍可读）」
+ *   与「库真的坏了（只能直扫）」。
+ *
+ * ★ 重建失败会进入冷却（见 `REBUILD_RETRY_COOLDOWN_MS`）：冷却期内直接返回
+ *   上一次的失败原因，**不再跑一遍全量重建** —— 否则每次轮询都白等 73 秒。
  */
 function refreshLocalDb(input: {
   dbPath: string
@@ -700,6 +763,13 @@ function refreshLocalDb(input: {
   ].join('\u0000')
 
   return singleFlight(refreshFlights, key, async (): Promise<RefreshOutcome> => {
+    // ★ 冷却：上一轮重建失败后，先不重复跑全量重建（见 REBUILD_RETRY_COOLDOWN_MS）。
+    //   返回的仍是「本次没刷成」，调用方照旧读库里的旧数并如实提示。
+    const cooldownKey = rebuildCooldownKey(input)
+    pruneRebuildCooldowns(Date.now())
+    const cooled = rebuildCooldowns.get(cooldownKey)
+    if (cooled !== undefined) return { failure: cooled.failure, rebuild: true }
+
     try {
       if (input.dshRoots.length > 0) {
         await ingest({
@@ -716,9 +786,14 @@ function refreshLocalDb(input: {
           ...(input.onProgress ? { onProgress: input.onProgress } : {}),
         })
       }
+      // 刷新成功 ⇒ 之前那轮重建失败已经不再是当前状态，清掉冷却。
+      rebuildCooldowns.delete(cooldownKey)
       return {}
     } catch (err) {
-      return { failure: msg(err), locked: isLockError(err) }
+      const failure = msg(err)
+      const rebuild = isRebuildIncompleteError(err)
+      if (rebuild) rebuildCooldowns.set(cooldownKey, { failure, at: Date.now() })
+      return { failure, locked: isLockError(err), ...(rebuild ? { rebuild: true } : {}) }
     }
   })
 }

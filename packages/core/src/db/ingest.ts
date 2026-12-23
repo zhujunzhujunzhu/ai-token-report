@@ -34,7 +34,7 @@ import { basename, dirname } from 'node:path'
 
 import { scanIncremental, listSessionFiles, listSessionFilesFromPaths, sessionLogVersion, SESSION_SCAN_REVISION,
   sessionsRootList, type ScanOptions, type FileCursor, type WatermarkLookup,
-  type SessionsRootInput } from '../scanner.js'
+  type IncompleteFile, type IncompleteFileReason, type SessionsRootInput } from '../scanner.js'
 import type { ScanDiagnostics, SessionMeta, UsageRecord } from '../types.js'
 import type { WireTokenRecord } from '@ai-token-report/shared'
 import { portalDialect, type PortalStore } from './portal-db.js'
@@ -148,7 +148,7 @@ export async function ingest(options: IngestOptions): Promise<IngestResult> {
     })
     if (reset && (scan.diagnostics.filesFailed > 0 || scan.diagnostics.framesFailed > 0 ||
       scan.files.some(file => file.cursor?.byteOffset !== file.size))) {
-      throw new Error('日志尚未完整读取，本地统计缓存重建已延后，原缓存保留')
+      throw rebuildIncompleteError(scan.incompleteFiles)
     }
 
     // 完全未变化时不产生任何写事务，也不改诊断时间戳。
@@ -317,6 +317,48 @@ export async function ingest(options: IngestOptions): Promise<IngestResult> {
     // 只关闭自己打开的连接；外部传入的由调用方管理
     if (ownsDb) db.close()
   }
+}
+
+/**
+ * 「重建时日志读取不完整」的错误码。
+ *
+ * ★ 调用方（`db/stats.ts`）靠它把这种失败与「库被占用 / 写失败 / 库损坏」区分开：
+ *   前者是**日志侧**问题，库本身可读（数据只是没刷新）；后者才可能需要直扫。
+ *   靠错误文案做判断会在改一次措辞时静默失效。
+ */
+export const LOCAL_REBUILD_INCOMPLETE = 'LOCAL_REBUILD_INCOMPLETE'
+
+/** 这个错误是不是「重建时日志读取不完整」（见 {@link LOCAL_REBUILD_INCOMPLETE}）。 */
+export function isRebuildIncompleteError(error: unknown): boolean {
+  return (error as { code?: unknown } | null | undefined)?.code === LOCAL_REBUILD_INCOMPLETE
+}
+
+/** 没读完整的原因 → 给人看的短语（只用于错误文案，不影响任何判定）。 */
+const INCOMPLETE_REASON_TEXT: Record<IncompleteFileReason, string> = {
+  stat: '无法读取文件信息',
+  read: '无法读取文件内容',
+  frames: '有坏帧',
+  tail: '尾部有未写完的帧',
+}
+
+/**
+ * 重建失败的错误。
+ *
+ * 🚨 必须带出**读不完整的文件路径**：只给一句「日志尚未完整读取」时，排查者
+ *   只能把全部日志逐文件解码一遍才能定位（本机实测 1352 个文件 / 831 MB）。
+ *   最多列 3 个（面板红字要能读），其余只报个数。
+ */
+function rebuildIncompleteError(files: readonly IncompleteFile[]): Error {
+  const shown = files.slice(0, 3).map((file) => {
+    const reasons = file.reasons.map((reason) => INCOMPLETE_REASON_TEXT[reason]).join('、')
+    return `${file.filePath}（${reasons}）`
+  })
+  const suffix = files.length === 0 ? ''
+    : files.length > 3 ? `：${shown.join('；')}；等共 ${files.length} 个文件`
+    : `：${shown.join('；')}`
+  const error = new Error(`日志尚未完整读取，本地统计缓存重建已延后，原缓存保留${suffix}`)
+  ;(error as Error & { code: string }).code = LOCAL_REBUILD_INCOMPLETE
+  return error
 }
 
 /**

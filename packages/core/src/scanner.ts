@@ -799,6 +799,23 @@ export interface IncrementalFileResult {
   cursor?: FileCursor
 }
 
+/** 一个文件「没读完整」的原因。 */
+export type IncompleteFileReason = 'stat' | 'read' | 'frames' | 'tail'
+
+/**
+ * 本轮没有完整读取的文件。
+ *
+ * ★ 只有**重建**（`reset`）会把它当致命：整库派生必须来自完整日志，
+ *   否则宁可推迟重建、保留原缓存（见 `db/ingest.ts` 的判定）。
+ *   增量轮允许尾部半帧（那正是正在写的会话），所以这里只是**报错材料**，
+ *   不参与增量轮的成败。
+ */
+export interface IncompleteFile {
+  filePath: string
+  /** 失败原因（同一文件可能同时命中多项，例如「有坏帧」+「尾部未写完」）。 */
+  reasons: readonly IncompleteFileReason[]
+}
+
 /** 帧数用于兼容旧调用方，字节光标使追加一帧的成本不再取决于历史文件长度。 */
 export interface FileCursor {
   byteOffset: number
@@ -819,6 +836,14 @@ export interface IncrementalScanResult {
   filteredBySeq: number
   /** 实际读取的压缩字节数，用来区分全文件重扫与真正的尾部续读。 */
   bytesRead: number
+  /**
+   * 本轮没有完整读取的文件（见 {@link IncompleteFile}）。
+   *
+   * 由 `scanIncremental` 逐文件记录：重建失败时调用方据此报出**具体是哪个文件**
+   * —— 只给一句「日志尚未完整读取」时，排查者只能把全部日志逐文件解码去猜
+   * （本机实测 1352 个文件 / 831 MB）。
+   */
+  incompleteFiles: IncompleteFile[]
 }
 
 /** 上一轮的水位线查表接口——避免 scanner 直接依赖 state 模块。 */
@@ -911,6 +936,15 @@ export async function scanIncremental(
   // 必须从上一轮或同轮更早的文件继承，否则项目归属会丢。
   const cwdBySession = new Map<string, string | null>()
 
+  // 重建判定与报错材料：哪个文件没读完整（stat/读取失败、坏帧、尾部未写完）。
+  // 增量轮同样会记录（活跃会话的尾部半帧很常见），但它只在**重建**轮被消费。
+  const incomplete = new Map<string, Set<IncompleteFileReason>>()
+  const markIncomplete = (filePath: string, reason: IncompleteFileReason): void => {
+    const reasons = incomplete.get(filePath) ?? new Set<IncompleteFileReason>()
+    reasons.add(reason)
+    incomplete.set(filePath, reasons)
+  }
+
   for (const meta of files) {
     let size: number
     let mtimeMs: number
@@ -922,6 +956,7 @@ export async function scanIncremental(
       identity = fileIdentity(st)
     } catch {
       diagnostics.filesFailed++
+      markIncomplete(meta.filePath, 'stat')
       done++
       options.onProgress?.(done, files.length, meta.filePath)
       continue
@@ -958,6 +993,7 @@ export async function scanIncremental(
       tail = await readTail(meta.filePath, cursor)
     } catch {
       diagnostics.filesFailed++
+      markIncomplete(meta.filePath, 'read')
       done++
       options.onProgress?.(done, files.length, meta.filePath)
       continue
@@ -986,6 +1022,10 @@ export async function scanIncremental(
     collector.finish()
     diagnostics.framesOk += decoded.framesOk
     diagnostics.framesFailed += decoded.framesFailed
+    // 「坏帧」与「尾部未写完」分开记：前者可能是文件永久损坏（中间坏帧），
+    // 后者只是扫描时那一次尾部帧还没写完（下一次扫描通常会补齐）。
+    if (decoded.framesFailed > 0) markIncomplete(meta.filePath, 'frames')
+    if (tail.offset + decoded.byteOffset !== tail.size) markIncomplete(meta.filePath, 'tail')
     cwdBySession.set(meta.sessionId, parseState.cwd)
     meta.cwd = parseState.cwd
 
@@ -1031,5 +1071,17 @@ export async function scanIncremental(
     options.onProgress?.(done, files.length, meta.filePath)
   }
 
-  return { records, files: fileResults, diagnostics, skippedUnchanged, filteredBySeq, bytesRead }
+  return {
+    records,
+    files: fileResults,
+    diagnostics,
+    skippedUnchanged,
+    filteredBySeq,
+    bytesRead,
+    // 原因按固定顺序输出（而不是 Set 的插入顺序），让报错文案稳定、可断言。
+    incompleteFiles: [...incomplete].map(([filePath, reasons]) => ({
+      filePath,
+      reasons: (['stat', 'read', 'frames', 'tail'] as const).filter((reason) => reasons.has(reason)),
+    })),
+  }
 }
