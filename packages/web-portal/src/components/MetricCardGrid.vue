@@ -8,7 +8,6 @@ import {
   Connection,
   ChatDotRound,
   DataLine,
-  Warning,
   Wallet,
 } from '@element-plus/icons-vue'
 import type { OverviewResponse } from '@ai-token-report/shared'
@@ -89,17 +88,10 @@ const cards = computed(() => {
       icon: DataLine,
       tone: 'blue',
     },
-    {
-      label: '未署名占比',
-      value: o ? formatPercent(o.unattributedRate) : '—',
-      exact: '',
-      unit: '',
-      hint: o?.unattributedRate
-        ? '存在未归属记录，请查看采集诊断'
-        : '当前范围内未归属调用的比例',
-      icon: Warning,
-      tone: o?.unattributedRate ? 'amber' : 'green',
-    },
+    /**
+     * 按产品要求，总览（以及复用本组件的人员详情）不再展示「未署名占比」指标卡。
+     * 接口仍保留该字段，采集诊断页继续承担未署名核查；这里不渲染，也不在前端补算。
+     */
   ]
 })
 </script>

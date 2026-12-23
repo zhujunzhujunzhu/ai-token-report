@@ -262,13 +262,20 @@ try {
     '调用次数',
     '会话数',
     '平均每次调用',
-    '未署名占比',
     '用量趋势',
     '人员排行',
     '分组排行',
   ])
     check(`总览含 ${label}`, dashboardHtml.includes(label))
   check('总览直接展示接口总量', dashboardHtml.includes('1,500'))
+  // 未署名占比指标卡已按产品要求从总览移除（无论是否适用都不渲染）。
+  check('总览不再渲染未署名占比指标卡', dashboardHtml.includes('未署名占比') === false)
+  dashboard.overview = { ...overviewFixture, unattributedRateApplicable: false }
+  const scopedOverviewHtml = await render('/src/views/DashboardView.vue')
+  check('总览：不适用范围内同样不渲染未署名占比指标卡',
+    scopedOverviewHtml.includes('未署名占比') === false &&
+    scopedOverviewHtml.includes('计费总量'))
+  dashboard.overview = overviewFixture
   // ★ 趋势图上的两个开关必须真的渲染出来：没有它们，使用者只能看到一条合计线，
   //   而「按用户 / 按模型」这件事在页面上根本无从表达。
   for (const label of ['合计', '按用户', '按模型', 'Token 用量'])
