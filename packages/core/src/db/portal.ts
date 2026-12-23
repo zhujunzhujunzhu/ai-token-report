@@ -62,6 +62,7 @@ import {
   costByDimensionQuery,
   costByMemberQuery,
   costTotalsQuery,
+  distinctAllCwdsQuery,
   distinctUsersQuery,
   groupsQuery,
   groupRowsFromProject,
@@ -92,6 +93,8 @@ import {
   type RawCostRow,
   type CostQueryPrice,
   type RawGroupRow,
+  DrillScopeTooLargeError,
+  MAX_EXACT_CWDS,
   type StackRow,
   type TimeBucketRow,
 } from './query.js'
@@ -118,6 +121,7 @@ import {
   type ModelPrice,
   type PriceSlot,
   type PricingProvenance,
+  type StatsDrillSelector,
 } from '@ai-token-report/shared'
 // ⚠️ `toDayKey()` / `toHourKey()` / `projectName()` 是**内核**的（`aggregate.ts`），
 //   不是 shared 的：它们定义的是「怎么分桶 / 怎么切项目名」。
@@ -154,7 +158,17 @@ function isTimeWindowOnly(filter: QueryFilter): boolean {
     //   与「这个筛选不支持汇总表」变成同一个现象。
     || (filter.sources?.length ?? 0) > 0
     || filter.unattributedOnly === true
+    // 精确下钻条件同样不是汇总表能表达的东西（source / cwd 列不在汇总表里，
+    // provider/model 的归一化表达式也不是汇总表的键）。
+    || hasExactDrillFilter(filter)
   return !hasDimension
+}
+
+/** 是否带了精确下钻条件（含已解析的 cwd 白名单）。 */
+function hasExactDrillFilter(filter: QueryFilter): boolean {
+  return filter.exactProvider !== undefined || filter.exactModel !== undefined
+    || filter.exactProviderModel !== undefined || filter.exactSource !== undefined
+    || filter.exactCwdSet !== undefined
 }
 
 /**
@@ -316,6 +330,11 @@ export interface PortalRecordRow {
    */
   modelRaw: string
   cwd: string | null
+  /**
+   * 归一化后的项目名（与 `by=project` 的 `groups()` / 金额折叠共用同一个
+   * `#projectOf`）。无 cwd / 空串等回落 `(unknown)`；原始 cwd 仍原样保留。
+   */
+  project: string
   /**
    * ★ v9：这条用量是哪个客户端写的（`dsh` / `codex` / `claude-code` / …）。
    *
@@ -721,7 +740,7 @@ export class PortalStatsSession {
       // ⚠️ 逐行的价必须按**每条事件自己的时刻**解析（`resolvePrice`），
       //   不能拿分桶后的总量去乘一个价：一个桶里可能横跨一次换价，
       //   也可能横跨高峰与闲时（同一行价的两套数）。
-      const q = timeBucketRowsQuery(this.#filter, false, this.#normalize, true)
+      const q = timeBucketRowsQuery(this.#filter, false, this.#normalize, true, this.#dialect)
       const rows = await this.readRows<TimeBucketRow & { provider?: unknown; model?: unknown }>(q.sql, q.params)
       for (const row of rows) {
         const ts = num(row.ts)
@@ -826,8 +845,10 @@ export class PortalStatsSession {
     //   ⚠️ 这不是缺陷而是取舍：给汇总表加来源维要重建全部汇总行（v9 不做），
     //   而来源筛选是**少数派查询**，退原始表的代价可以接受（与本地库同一取舍）。
     if ((this.#filter.sources?.length ?? 0) > 0) return this.#rollupState
+    // 精确下钻条件（含 cwd 白名单）同样不在汇总表的键里：显式退化，不靠 SQL 报错被 catch。
+    if (hasExactDrillFilter(this.#filter)) return this.#rollupState
     try {
-      const { sql, params } = buildWhere(this.#filter, undefined)
+      const { sql, params } = buildWhere(this.#filter, undefined, this.#dialect)
       const source = await this.readRow<{ c: unknown }>(
         `SELECT COUNT(*) AS c FROM ${EVENT_TABLE}${sql}`, params,
       )
@@ -856,7 +877,7 @@ export class PortalStatsSession {
   async #rollupSeries(granularity: 'day' | 'hour'): Promise<{ bucket: string; counts: TokenCounts }[] | null> {
     if (!isTimeWindowOnly(this.#filter)) return null
     const table = granularity === 'day' ? 'usage_rollup_day' : 'usage_rollup_hour'
-    const { sql, params } = buildWhere(this.#filter, undefined)
+    const { sql, params } = buildWhere(this.#filter, undefined, this.#dialect)
     const rows = await this.readRows<{
       day_key: unknown; hour_of_day?: unknown
       input_tokens: unknown; output_tokens: unknown; cache_read_tokens: unknown; cache_write_tokens: unknown
@@ -948,7 +969,7 @@ export class PortalStatsSession {
       if (isTimeWindowOnly(this.#filter)) {
         // ① 全历史折叠表（不带日期）—— 只在**没有时间窗**时用得到
         try {
-          const { sql } = buildWhere(this.#filter, undefined)
+          const { sql } = buildWhere(this.#filter, undefined, this.#dialect)
           if (!sql) {
             const rows = await this.readRows<{ hour_of_day: unknown; day_kind: unknown; calls: unknown; input_tokens: unknown; output_tokens: unknown; cache_read_tokens: unknown; cache_write_tokens: unknown; reasoning_tokens: unknown }>(
               'SELECT hour_of_day, day_kind, calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens FROM usage_rollup_hod',
@@ -959,7 +980,7 @@ export class PortalStatsSession {
         } catch { /* 退 ② / ③ */ }
         // ② 保留窗口内的小时表（带日期）
         try {
-          const { sql, params } = buildWhere(this.#filter, undefined)
+          const { sql, params } = buildWhere(this.#filter, undefined, this.#dialect)
           const rows = await this.readRows<{ hour_of_day: unknown; calls: unknown; input_tokens: unknown; output_tokens: unknown; cache_read_tokens: unknown; cache_write_tokens: unknown; reasoning_tokens: unknown }>(
             `SELECT hour_of_day, calls, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens FROM usage_rollup_hour${sql}`,
             params,
@@ -971,6 +992,7 @@ export class PortalStatsSession {
     }
     // ③ 原始表：永远正确的兜底。分桶在 JS 侧做（`toHourOfDay`），不用 SQL 的 HOUR()。
     const filter = { ...this.#filter, sinceMs: undefined, untilMs: undefined }
+    // 原始表兜底保持既有行为（其归一化筛选缺口不属本次下钻范围，另行处理）。
     const q = timeBucketRowsQuery(filter)
     const rows = await this.readRows<TimeBucketRow>(q.sql, q.params, filter)
     const buckets = new Map<number, TokenCounts>()
@@ -993,7 +1015,7 @@ export class PortalStatsSession {
 
   /** 概览三项素材来自同一次扫描，也避免上报恰逢三次查询时互相对不上。 */
   async overviewCounts(): Promise<{ total: TokenCounts; sessions: number; unattributed: number }> {
-    const q = overviewCountsQuery(this.#filter, this.#normalize)
+    const q = overviewCountsQuery(this.#filter, this.#normalize, this.#dialect)
     const [row] = await this.aggregate<{
       calls: unknown; input: unknown; output: unknown; cache_read: unknown;
       cache_write: unknown; reasoning: unknown; sessions: unknown; unattributed: unknown;
@@ -1013,7 +1035,7 @@ export class PortalStatsSession {
 
   /** 总计（四项独立 + calls）。派生指标请用 `derive()` / `shared/metrics.ts`。 */
   async totals(): Promise<TokenCounts> {
-    const q = totalsQuery(this.#filter, this.#normalize)
+    const q = totalsQuery(this.#filter, this.#normalize, this.#dialect)
     const row = await this.readRow<{
       calls: unknown
       input: unknown
@@ -1055,14 +1077,14 @@ export class PortalStatsSession {
 
   /** 涉及的会话数（按筛选去重）。 */
   async sessions(): Promise<number> {
-    const q = sessionCountQuery(this.#filter, this.#normalize)
+    const q = sessionCountQuery(this.#filter, this.#normalize, this.#dialect)
     const row = await this.readRow<{ c: unknown }>(q.sql, q.params)
     return num(row?.c)
   }
 
   /** 未归属的调用条数（`user_id IS NULL`）。 */
   async unattributedCalls(): Promise<number> {
-    const q = unattributedCallsQuery(this.#filter, this.#normalize)
+    const q = unattributedCallsQuery(this.#filter, this.#normalize, this.#dialect)
     const row = await this.readRow<{ c: unknown }>(q.sql, q.params)
     return num(row?.c)
   }
@@ -1070,20 +1092,20 @@ export class PortalStatsSession {
   /** 非空归属分组数；成员视图按稳定人员与历史身份分别计数，旧视图按 `user_id` 去重。 */
   async distinctUsers(): Promise<number> {
     if (this.#filter.identityView === 'member') {
-      const { sql, params } = buildWhere(this.#filter, this.#normalize)
+      const { sql, params } = buildWhere(this.#filter, this.#normalize, this.#dialect)
       const row = await this.readRow<{ c: unknown }>(`SELECT COUNT(*) AS c FROM (
         SELECT member_id, CASE WHEN member_id IS NULL THEN user_id ELSE NULL END AS legacy_id
         FROM ${EVENT_TABLE}${sql}${sql ? ' AND' : ' WHERE'} (member_id IS NOT NULL OR user_id IS NOT NULL)
         GROUP BY member_id, legacy_id) AS identities`, params)
       return num(row?.c)
     }
-    const q = distinctUsersQuery(this.#filter, this.#normalize)
+    const q = distinctUsersQuery(this.#filter, this.#normalize, this.#dialect)
     const row = await this.readRow<{ c: unknown }>(q.sql, q.params)
     return num(row?.c)
   }
 
   /** 数据的时间边界。NULL 必须保持 null（见 `numOrNull`）。 */
-  async timeBounds(): Promise<{ earliest: number | null; latest: number | null }> {    const q = timeBoundsQuery(this.#filter, this.#normalize)
+  async timeBounds(): Promise<{ earliest: number | null; latest: number | null }> {    const q = timeBoundsQuery(this.#filter, this.#normalize, this.#dialect)
     const row = await this.readRow<{ lo: unknown; hi: unknown }>(q.sql, q.params)
     return { earliest: numOrNull(row?.lo), latest: numOrNull(row?.hi) }
   }
@@ -1107,7 +1129,7 @@ export class PortalStatsSession {
    *   长得一模一样 —— 而后者才是诊断页要抓的东西。
    */
   async sourceCoverage(): Promise<PortalSourceCoverageRow[]> {
-    const { sql, params } = buildWhere(this.#filter, this.#normalize)
+    const { sql, params } = buildWhere(this.#filter, this.#normalize, this.#dialect)
     const rows = await this.readRows<{
       source: string | null
       input: unknown
@@ -1166,7 +1188,7 @@ export class PortalStatsSession {
   async reporterCoverage(limit = 10): Promise<PortalReporterCoverageRow[]> {
     if (this.#filter.identityView !== 'member') {
       // 旧视图下只有 `user_id` 一列，键与展示名都退化成它本身。
-      const { sql, params } = buildWhere(this.#filter, this.#normalize)
+      const { sql, params } = buildWhere(this.#filter, this.#normalize, this.#dialect)
       const rows = await this.readRows<{
         user_id: string | null
         user_name: string | null
@@ -1206,7 +1228,7 @@ export class PortalStatsSession {
       })
     }
 
-    const { sql, params } = buildWhere(this.#filter, this.#normalize)
+    const { sql, params } = buildWhere(this.#filter, this.#normalize, this.#dialect)
     const rows = await this.readRows<{
       member_id: string | null
       legacy_id: string | null
@@ -1287,8 +1309,8 @@ export class PortalStatsSession {
 
     // `project`：先按 cwd 聚合，再按项目名在 JS 侧合并
     if (dim === 'project') {
-      const groups = projectGroupsQuery(this.#filter)
-      const pairs = projectSessionsQuery(this.#filter)
+      const groups = projectGroupsQuery(this.#filter, this.#normalize, this.#dialect)
+      const pairs = projectSessionsQuery(this.#filter, this.#normalize, this.#dialect)
       const rows = await this.readRows<ProjectGroupRow>(groups.sql, groups.params)
       const sessionPairs = await this.readRows<ProjectSessionPair>(pairs.sql, pairs.params)
       // ★ 项目归一化（v11）就在这里生效：先按 cwd 聚合、再按项目名合并的
@@ -1299,7 +1321,7 @@ export class PortalStatsSession {
 
     // day / hour：时间键必须在 JS 侧算（见 `dimensionExpression` 的注释）
     if (dim === 'day' || dim === 'hour') {
-      const rowsQuery = timeBucketRowsQuery(this.#filter, true, this.#normalize)
+      const rowsQuery = timeBucketRowsQuery(this.#filter, true, this.#normalize, false, this.#dialect)
       const rows = await this.readRows<TimeBucketRow>(rowsQuery.sql, rowsQuery.params)
       return groupRowsFromTime(rows, dim)
     }
@@ -1339,7 +1361,7 @@ export class PortalStatsSession {
 
   /** 按固定人员 ID 聚合；未确认历史的 key 与当前人员、真正未归属互不混淆。 */
   private async memberGroups(): Promise<QueryGroupRow[]> {
-    const { sql, params } = buildWhere(this.#filter, this.#normalize)
+    const { sql, params } = buildWhere(this.#filter, this.#normalize, this.#dialect)
     const rows = await this.aggregate<RawGroupRow & {
       member_id: string | null; legacy_id: string | null; snapshot_name: string | null
       display_name: string | null
@@ -1376,7 +1398,7 @@ export class PortalStatsSession {
    *   不带表别名的裸列名（它要同时服务本地库路径），直接用在 JOIN 上会歧义。
    */
   private async groupGroups(): Promise<QueryGroupRow[]> {
-    const { sql, params } = buildWhere(this.#filter, this.#normalize)
+    const { sql, params } = buildWhere(this.#filter, this.#normalize, this.#dialect)
     const rows = await this.aggregate<RawGroupRow & { grp_name: string } >({
       sql: `SELECT g.group_id AS grp_key, g.name AS grp_name,
               SUM(x.input_tokens) AS input, SUM(x.output_tokens) AS output,
@@ -1395,7 +1417,7 @@ export class PortalStatsSession {
   /** 旧页面无法表达同名/改名关系时明确拒绝，不能输出看似合理的合并排行。 */
   async assertLegacyIdentityView(): Promise<void> {
     if (this.#filter.identityView === 'member') return
-    const { sql, params } = buildWhere(this.#filter, this.#normalize)
+    const { sql, params } = buildWhere(this.#filter, this.#normalize, this.#dialect)
     const pairs = await this.readRows<{ member_id: string | null; user_id: string | null }>(
       `SELECT DISTINCT member_id, user_id FROM ${EVENT_TABLE}${sql}`, params,
     )
@@ -1439,7 +1461,7 @@ export class PortalStatsSession {
     // ⚠️ `withCost` 时连 provider / model 一起取：每个点的金额必须按**该点里
     //   每条事件当时的价**算，而价是按 (provider, model) 定的。
     //   拿「这个点一共多少 token」× 某个价 = 用一个平均单价算账，那是错的。
-    const q = timeBucketRowsQuery(this.#filter, false, this.#normalize, this.#withCost)
+    const q = timeBucketRowsQuery(this.#filter, false, this.#normalize, this.#withCost, this.#dialect)
     const source = await this.sourceQuery(q)
     const prices = this.#withCost ? (await this.prices()).list : null
     return aggregateFlight(this.#target, this.kind,
@@ -1497,7 +1519,7 @@ export class PortalStatsSession {
     dim: 'user' | 'model',
     granularity: 'day' | 'hour',
   ): Promise<PortalStackSeries[]> {
-    const q = stackRowsQuery(dim, this.#filter, this.#normalize, this.#withCost)
+    const q = stackRowsQuery(dim, this.#filter, this.#normalize, this.#withCost, this.#dialect)
     const rows = await this.readRows<StackRow>(q.sql, q.params)
     /**
      * 只有 `user` 维度才有归属可言。
@@ -1650,7 +1672,7 @@ export class PortalStatsSession {
 
   /** 明细分页（最新在前）。返回总行数供页面算分页。 */
   async records(limit: number, offset: number): Promise<{ total: number; rows: PortalRecordRow[] }> {
-    const { sql, params } = buildWhere(this.#filter, this.#normalize)
+    const { sql, params } = buildWhere(this.#filter, this.#normalize, this.#dialect)
 
     // ⚠️ 这条 SQL 刻意留在本文件：它带 `user_id`（**上报库专有**的列，
     //   本地库那三列恒为 NULL），因此不与本地路径共用。
@@ -1705,6 +1727,7 @@ export class PortalStatsSession {
           } : {}),
           ...mapRecordNames(r),
           cwd: r.cwd,
+          project: this.#projectOf(r.cwd),
           // ★ v9 来源：明细也要带它 —— 「这条用量是谁写的」在逐条核对时同样要能看见
           //   （例如「看板上筛了 Codex，但这一行其实是 DSH 的」这种问题只在这里看得出来）。
           source: r.source,
@@ -1778,19 +1801,79 @@ export async function openPortalStats(
    *   追加在末尾让所有既有调用点一个字节都不用改。
    */
   loadProjectAliases?: (store: PortalStore) => Promise<ProjectAliasMap>,
+  /**
+   * 可选：精确下钻 selector（由 `/api/v1/stats/drilldown` 传入）。
+   *
+   * ★ 必须在同一连接、同一份已加载的规则快照之后把 selector 合并进有效 filter：
+   *   - provider / model / provider-model / source → 加对应 exact 等值条件；
+   *   - project → 先用查看者同一个 `projectNormalizer().resolve`（无规则即
+   *     `projectName`）在当前**已收窄 base filter** 范围内解析 cwd 白名单
+   *     （含 null / 空串），再写 `exactCwdSet`（空集合也保留，由 buildWhere 恒假）。
+   *   解析只做一次，后续 summary / split / records 共用同一有效 filter。
+   */
+  selector?: StatsDrillSelector,
 ): Promise<PortalStatsSession> {
   const store = await openPortalStore(target)
   try {
     const aliases = loadAliases ? await loadAliases(store) : EMPTY_ALIAS_RULES
     const projectAliases = loadProjectAliases ? await loadProjectAliases(store) : undefined
+    const effectiveFilter = selector
+      ? await applyDrillSelector(store, filter, selector, aliases, projectAliases)
+      : filter
     const session = new PortalStatsSession({
-      store, target, filter, withCost,
+      store, target, filter: effectiveFilter, withCost,
       ...(aliases.providers.size > 0 || aliases.models.length > 0 ? { aliases } : {}),
       ...(projectAliases && projectAliases.size > 0 ? { projectAliases } : {}),
     })
     await session.assertLegacyIdentityView()
     return session
   } catch (error) { await store.close(); throw error }
+}
+
+/**
+ * 把一个 `StatsDrillSelector` 合并进有效的 `QueryFilter`（额外的 AND 层）。
+ *
+ * ⚠️ 项目 selector **不**直接写进 SQL：先用与 `groups('project')` / 金额折叠
+ *   完全相同的 `projectOf(cwd)` 解析器，在 base filter 范围内求出 cwd 白名单。
+ *   这里刻意包含 `cwd IS NULL` 与空串（`projectName(null/'' ) === '(unknown)'`），
+ *   也不特判 `(unknown)` —— 真实目录名 / 别名折叠到它时同样要命中。
+ *   白名单为空且不匹配 null 时仍返回 `exactCwdSet`（`values=[]`），
+ *   `buildWhere()` 会生成 `1 = 0`，绝不会退化成无条件。
+ */
+export async function applyDrillSelector(
+  store: PortalStore,
+  filter: QueryFilter,
+  selector: StatsDrillSelector,
+  aliases: AliasRules = EMPTY_ALIAS_RULES,
+  projectAliases?: ProjectAliasMap,
+): Promise<QueryFilter> {
+  if (selector.dimension !== 'project') {
+    const field = selector.dimension === 'provider-model' ? 'exactProviderModel'
+      : selector.dimension === 'model' ? 'exactModel'
+        : selector.dimension === 'provider' ? 'exactProvider'
+          : 'exactSource'
+    return { ...filter, [field]: selector.value }
+  }
+
+  const dialect = portalDialect(store.kind)
+  const normalize = aliases.providers.size > 0 || aliases.models.length > 0
+    ? providerNormalizer(aliases, dialect)
+    : undefined
+  const projectOf = projectAliases && projectAliases.size > 0
+    ? projectNormalizer(projectAliases).resolve
+    : projectName
+  const candidates = distinctAllCwdsQuery(filter, normalize, dialect)
+  const rows = await store.all<{ cwd: unknown }>(candidates.sql, candidates.params)
+  const values: string[] = []
+  let includeNull = false
+  for (const row of rows) {
+    const cwd = row.cwd === null || row.cwd === undefined ? null : String(row.cwd)
+    if (projectOf(cwd) !== selector.value) continue
+    if (cwd === null) includeNull = true
+    else values.push(cwd)
+  }
+  if (values.length + (includeNull ? 1 : 0) > MAX_EXACT_CWDS) throw new DrillScopeTooLargeError()
+  return { ...filter, exactCwdSet: { values, includeNull } }
 }
 
 /** HTTP 层将它映射为 409，数据库故障仍保持 503。 */

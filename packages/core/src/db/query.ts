@@ -69,6 +69,39 @@ import {
  */
 export type QueryDimension = GroupDimension | 'user' | 'group'
 
+/**
+ * 精确下钻的项目 cwd 白名单。
+ *
+ * ★ **存在即启用**：`exactCwdSet` 是 `undefined` 才表示「没有项目条件」。
+ *   `values=[] && includeNull=false` 是合法的空匹配，必须生成恒假条件 ——
+ *   省略它会从「0 行」变成「全量」，这是最危险的静默错数。
+ */
+export interface ExactCwdSet {
+  /** 由同一个 `projectOf(cwd)` 解析器筛出的原始 cwd（可含空串）。 */
+  values: string[]
+  /** `projectOf(null) === 目标项目名` 时为 true（如 `(unknown)`）。 */
+  includeNull: boolean
+}
+
+/**
+ * 一个项目切片最多允许携带的 cwd 数。
+ *
+ * ⚠️ 它是**绑定的安全上限**，不是展示截断：SQLite（旧版 999 / 新版 32766）
+ *    与 MySQL（65535 个占位符）都有硬上限；超限必须明确报错，绝不静默截断
+ *    （少几个 cwd = 少算几笔调用，页面上看不出来）。10,000 给「数百 cwd +
+ *    null」留足余量，也低于两种后端常见的 32766 上限。
+ */
+export const MAX_EXACT_CWDS = 10_000
+
+/** 项目下钻的 cwd 白名单超过安全上限；路由层映射为明确错误，不截断。 */
+export class DrillScopeTooLargeError extends Error {
+  readonly code = 'drill_scope_too_large'
+  constructor(limit = MAX_EXACT_CWDS) {
+    super(`该项目在当前筛选下包含的目录数超过安全上限（${limit}），无法下钻`)
+    this.name = 'DrillScopeTooLargeError'
+  }
+}
+
 /** 查询筛选条件。字段语义与 CLI 的 `--period/--provider/--model` 一致。 */
 export interface QueryFilter {
   identityView?: 'legacy' | 'member'
@@ -112,6 +145,21 @@ export interface QueryFilter {
    *   `--source code` 把 `codex` 也捞进来 —— 一个字母之差就是另一个采集方。
    */
   sources?: string[]
+  /**
+   * 精确下钻条件（仅 `GET /api/v1/stats/drilldown` 由服务端 selector 构造）。
+   *
+   * ⚠️ 这些字段都是**额外一层 AND**，与上面的 `providers/models/sources`
+   *    （OR 多选）语义不同：不能把精确值塞进上面的数组，否则会放宽范围。
+   *    同一请求只应出现其中一个精确维度（`exactProviderModel` 整键匹配或
+   *    `exactProvider` / `exactModel` / `exactSource` / `exactCwdSet`）。
+   */
+  exactProvider?: string
+  exactModel?: string
+  /** 归一化后的完整 `provider + "/" + model` 拼接键（不拆、不重拼）。 */
+  exactProviderModel?: string
+  exactSource?: string
+  /** 项目精确条件：由查看者同一 `projectOf(cwd)` 解析出的 cwd 白名单。 */
+  exactCwdSet?: ExactCwdSet
 }
 
 /** 一条从库里还原出来的原始行（对应 `UsageRecord`，但带 project 键）。 */
@@ -161,6 +209,11 @@ export interface RawEventRow {
 export function buildWhere(
   filter: QueryFilter,
   normalize?: ProviderNormalizer,
+  /**
+   * SQL 方言。`exactProviderModel` 的拼接必须与分组表达式同款
+   * （SQLite `||` / MySQL `CONCAT`）；旧调用不传时仍是 SQLite 语义。
+   */
+  dialect: PortalDialect = SQLITE_DIALECT,
 ): {
   sql: string
   params: Record<string, string | number>
@@ -205,6 +258,53 @@ export function buildWhere(
       params[key] = sourceValue
     })
     clauses.push(`(${parts.join(' OR ')})`)
+  }
+
+  // ── 精确下钻条件（额外 AND 层，不进上面的 OR 数组）────────────────
+  // 🚨 一律对**归一化后的表达式**做 `=`（区分大小写、不做 LIKE、不 trim），
+  //    且每个归一化表达式用**独立前缀**生成绑定参数：与上面的子串筛选
+  //    （`pf` / `mf`）共用前缀会相互覆盖绑定值，SQLite 静默少算。
+  if (filter.exactProvider !== undefined) {
+    clauses.push(`${normalizedProviderExpression(normalize, params, 'ep')} = $exact_provider`)
+    params['$exact_provider'] = filter.exactProvider
+  }
+  if (filter.exactModel !== undefined) {
+    clauses.push(`${normalizedModelExpression(normalize, params, 'em')} = $exact_model`)
+    params['$exact_model'] = filter.exactModel
+  }
+  if (filter.exactProviderModel !== undefined) {
+    const keyExpression = providerModelExpression(
+      dialect,
+      normalizedProviderExpression(normalize, params, 'epm'),
+      normalizedModelExpression(normalize, params, 'emm'),
+    )
+    clauses.push(`(${keyExpression}) = $exact_provider_model`)
+    params['$exact_provider_model'] = filter.exactProviderModel
+  }
+  if (filter.exactSource !== undefined) {
+    // 来源是原始值（受控枚举，查询期不归一化）；不复用 sources 的 OR 数组。
+    clauses.push('source = $exact_source')
+    params['$exact_source'] = filter.exactSource
+  }
+  if (filter.exactCwdSet !== undefined) {
+    const { values, includeNull } = filter.exactCwdSet
+    if (values.length + (includeNull ? 1 : 0) > MAX_EXACT_CWDS) throw new DrillScopeTooLargeError()
+    if (values.length === 0) {
+      if (!includeNull) {
+        // 存在但什么也没匹配到：恒假。绝不能省略条件（那会变成全量）。
+        clauses.push('1 = 0')
+      } else {
+        clauses.push('cwd IS NULL')
+      }
+    } else {
+      const keys = values.map((cwd, i) => {
+        const key = `$exact_cwd_${i}`
+        params[key] = cwd
+        return key
+      })
+      const inClause = `cwd IN (${keys.join(', ')})`
+      clauses.push(includeNull ? `(${inClause} OR cwd IS NULL)` : inClause)
+    }
   }
 
   // 归属：精确匹配。`unknown` 走 IS NULL —— 库里未归属的行 user_id 为 NULL，
@@ -518,8 +618,12 @@ export function toNumberOrNull(v: unknown): number | null {
 }
 
 /** 汇总四项 token 与调用次数（本地路径 `queryTotals` 与部门看板共用）。 */
-export function totalsQuery(filter: QueryFilter = {}, normalize?: ProviderNormalizer): SqlQuery {
-  const { sql, params } = buildWhere(filter, normalize)
+export function totalsQuery(
+  filter: QueryFilter = {},
+  normalize?: ProviderNormalizer,
+  dialect: PortalDialect = SQLITE_DIALECT,
+): SqlQuery {
+  const { sql, params } = buildWhere(filter, normalize, dialect)
   return {
     sql: `SELECT COUNT(*) AS calls,
                  SUM(input_tokens)       AS input,
@@ -533,8 +637,12 @@ export function totalsQuery(filter: QueryFilter = {}, normalize?: ProviderNormal
 }
 
 /** 概览的用量、会话与未归属计数一次取出，避免同一窗口重复扫描三次。 */
-export function overviewCountsQuery(filter: QueryFilter = {}, normalize?: ProviderNormalizer): SqlQuery {
-  const { sql, params } = buildWhere(filter, normalize)
+export function overviewCountsQuery(
+  filter: QueryFilter = {},
+  normalize?: ProviderNormalizer,
+  dialect: PortalDialect = SQLITE_DIALECT,
+): SqlQuery {
+  const { sql, params } = buildWhere(filter, normalize, dialect)
   const condition = filter.identityView === 'member' ? 'member_id IS NULL AND user_id IS NULL' : 'user_id IS NULL'
   return {
     sql: `SELECT COUNT(*) AS calls,
@@ -549,8 +657,12 @@ export function overviewCountsQuery(filter: QueryFilter = {}, normalize?: Provid
 }
 
 /** 去重会话数。 */
-export function sessionCountQuery(filter: QueryFilter = {}, normalize?: ProviderNormalizer): SqlQuery {
-  const { sql, params } = buildWhere(filter, normalize)
+export function sessionCountQuery(
+  filter: QueryFilter = {},
+  normalize?: ProviderNormalizer,
+  dialect: PortalDialect = SQLITE_DIALECT,
+): SqlQuery {
+  const { sql, params } = buildWhere(filter, normalize, dialect)
   return {
     sql: `SELECT COUNT(DISTINCT session_id) AS c FROM ${EVENT_TABLE}${sql}`,
     params,
@@ -558,8 +670,12 @@ export function sessionCountQuery(filter: QueryFilter = {}, normalize?: Provider
 }
 
 /** 最早 / 最晚事件时间。 */
-export function timeBoundsQuery(filter: QueryFilter = {}, normalize?: ProviderNormalizer): SqlQuery {
-  const { sql, params } = buildWhere(filter, normalize)
+export function timeBoundsQuery(
+  filter: QueryFilter = {},
+  normalize?: ProviderNormalizer,
+  dialect: PortalDialect = SQLITE_DIALECT,
+): SqlQuery {
+  const { sql, params } = buildWhere(filter, normalize, dialect)
   return {
     sql: `SELECT MIN(ts) AS lo, MAX(ts) AS hi FROM ${EVENT_TABLE}${sql}`,
     params,
@@ -572,8 +688,12 @@ export function timeBoundsQuery(filter: QueryFilter = {}, normalize?: ProviderNo
  * ★ 它必须与 {@link totalsQuery} 打上**同一组筛选条件**（同一个 filter），
  *   否则比值的分子分母来自两个数据集 —— 会算出大于 1 的占比。
  */
-export function unattributedCallsQuery(filter: QueryFilter = {}, normalize?: ProviderNormalizer): SqlQuery {
-  const { sql, params } = buildWhere(filter, normalize)
+export function unattributedCallsQuery(
+  filter: QueryFilter = {},
+  normalize?: ProviderNormalizer,
+  dialect: PortalDialect = SQLITE_DIALECT,
+): SqlQuery {
+  const { sql, params } = buildWhere(filter, normalize, dialect)
   // 未归属条件与筛选条件用 AND 组合：filter 里若已有 user_id 条件，
   // 也能正确收敛（例如只看某个已署名的人 → 未归属恒为 0）
   const condition = filter.identityView === 'member' ? 'member_id IS NULL AND user_id IS NULL' : 'user_id IS NULL'
@@ -582,8 +702,12 @@ export function unattributedCallsQuery(filter: QueryFilter = {}, normalize?: Pro
 }
 
 /** 已署名人数（按 `user_id` 去重）。 */
-export function distinctUsersQuery(filter: QueryFilter = {}, normalize?: ProviderNormalizer): SqlQuery {
-  const { sql, params } = buildWhere(filter, normalize)
+export function distinctUsersQuery(
+  filter: QueryFilter = {},
+  normalize?: ProviderNormalizer,
+  dialect: PortalDialect = SQLITE_DIALECT,
+): SqlQuery {
+  const { sql, params } = buildWhere(filter, normalize, dialect)
   return {
     sql: `SELECT COUNT(DISTINCT user_id) AS c FROM ${EVENT_TABLE}${sql}`,
     params,
@@ -613,7 +737,7 @@ export function groupsQuery(
   const dimExpr = dimensionExpression(dim, dialect, normalize, params)
   if (!dimExpr) return null
 
-  const { sql, params: whereParams } = buildWhere(filter, normalize)
+  const { sql, params: whereParams } = buildWhere(filter, normalize, dialect)
   return {
     sql: `SELECT ${dimExpr} AS grp_key,
                  SUM(input_tokens)       AS input,
@@ -801,7 +925,7 @@ function costQueryFor(
   withTarget = false,
   prices?: readonly CostQueryPrice[],
 ): SqlQuery {
-  const { sql, params: whereParams } = buildWhere(filter, normalize)
+  const { sql, params: whereParams } = buildWhere(filter, normalize, dialect)
   const targetCols = withTarget ? 'provider, model, ' : ''
   const targetGroup = withTarget ? 'provider, model, ' : ''
   // ★ 分组键可以是一列，也可以是两列（见 `COST_KEY_COLUMNS`）。一列时的 SQL
@@ -1128,8 +1252,9 @@ export function timeBucketRowsQuery(
    *   代价是每次扫描多两列，所以默认关。
    */
   withTarget = false,
+  dialect: PortalDialect = SQLITE_DIALECT,
 ): SqlQuery {
-  const { sql, params } = buildWhere(filter, normalize)
+  const { sql, params } = buildWhere(filter, normalize, dialect)
   const cols = [
     'ts',
     ...(withSessionId ? ['session_id'] : []),
@@ -1195,8 +1320,9 @@ export function stackRowsQuery(
    *   理由与 `timeBucketRowsQuery()` 的第 4 个参数完全相同。
    */
   withTarget = false,
+  dialect: PortalDialect = SQLITE_DIALECT,
 ): SqlQuery {
-  const { sql, params } = buildWhere(filter, normalize)
+  const { sql, params } = buildWhere(filter, normalize, dialect)
   // ★ `model` 维度的堆叠键走**归一化后的模型名**：堆叠图与「按模型」分组排行
   //   是同一件事的两种画法，一个折叠一个不折叠会让两张图的名字对不上 ——
   //   而使用者只会以为其中一张图坏了。
@@ -1219,8 +1345,17 @@ export function stackRowsQuery(
  *   （`D:\a\proj` → `proj`）只有 `aggregate.ts` 一份实现，SQL 里再写一遍
  *   就是第二条项目名实现。所以先按 cwd 聚合，再在 JS 侧按项目名合并。
  */
-export function projectGroupsQuery(filter: QueryFilter = {}): SqlQuery {
-  const { sql, params } = buildWhere(filter)
+export function projectGroupsQuery(
+  filter: QueryFilter = {},
+  /**
+   * 可选归一化器：上报库路径必须传，否则 provider/model 筛选会按**原始列**
+   * 比较展示名（配了别名规则时行集与其它维度 / 金额不一致）。本地调用不传，
+   * 与旧行为逐字相同。
+   */
+  normalize?: ProviderNormalizer,
+  dialect: PortalDialect = SQLITE_DIALECT,
+): SqlQuery {
+  const { sql, params } = buildWhere(filter, normalize, dialect)
   return {
     sql: `SELECT cwd,
                  SUM(input_tokens)       AS input,
@@ -1246,8 +1381,12 @@ export function projectGroupsQuery(filter: QueryFilter = {}): SqlQuery {
  *   （`D:\a\proj` 与 `D:\b\proj` 都叫 `proj`），同一会话在两者下都出现时
  *   相加会把它算两次。
  */
-export function projectSessionsQuery(filter: QueryFilter = {}): SqlQuery {
-  const { sql, params } = buildWhere(filter)
+export function projectSessionsQuery(
+  filter: QueryFilter = {},
+  normalize?: ProviderNormalizer,
+  dialect: PortalDialect = SQLITE_DIALECT,
+): SqlQuery {
+  const { sql, params } = buildWhere(filter, normalize, dialect)
   return { sql: `SELECT DISTINCT cwd, session_id FROM ${EVENT_TABLE}${sql}`, params }
 }
 
@@ -1269,10 +1408,34 @@ export function projectSessionsQuery(filter: QueryFilter = {}): SqlQuery {
  *   ⚠️ `cwd` 可能带出使用者路径（`C:\Users\alice\…`），所以调用方
  *   **必须**按查看者的数据范围收窄 —— 见 `stats-route.ts` 的 `#projects()`。
  */
-export function distinctCwdsQuery(filter: QueryFilter = {}): SqlQuery {
-  const { sql, params } = buildWhere(filter)
+export function distinctCwdsQuery(
+  filter: QueryFilter = {},
+  normalize?: ProviderNormalizer,
+  dialect: PortalDialect = SQLITE_DIALECT,
+): SqlQuery {
+  const { sql, params } = buildWhere(filter, normalize, dialect)
   return {
     sql: `SELECT DISTINCT cwd FROM ${EVENT_TABLE}${sql}${sql ? ' AND' : ' WHERE'} cwd IS NOT NULL ORDER BY cwd`,
+    params,
+  }
+}
+
+/**
+ * 项目下钻用的**全部**原始 cwd（含 `NULL` 与空串）。
+ *
+ * ⚠️ 不复用 {@link distinctCwdsQuery}：那个是 `/stats/projects` 候选用的，
+ *   带 `cwd IS NOT NULL` 且不带时间窗。项目下钻要把 `null` / `''` 归到
+ *   `(unknown)`，少取会漏掉未识别项目的用量；而且必须在**基础筛选**（含
+ *   查看者数据范围与归一化条件）内取，不能扫全库。
+ */
+export function distinctAllCwdsQuery(
+  filter: QueryFilter = {},
+  normalize?: ProviderNormalizer,
+  dialect: PortalDialect = SQLITE_DIALECT,
+): SqlQuery {
+  const { sql, params } = buildWhere(filter, normalize, dialect)
+  return {
+    sql: `SELECT DISTINCT cwd FROM ${EVENT_TABLE}${sql}`,
     params,
   }
 }

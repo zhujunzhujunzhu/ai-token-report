@@ -8,10 +8,13 @@
  */
 
 import {
+  STATS_DRILL_SPLITS,
   UNATTRIBUTED_USER,
   type BreakdownRow,
   type GroupBy,
   type RecordRow,
+  type StatsDrillDimension,
+  type StatsDrillSplitBy,
   type StatsGroupOption,
   type StatsMemberOption,
 } from '@ai-token-report/shared'
@@ -85,6 +88,90 @@ export const BREAKDOWN_TABS: { value: BreakdownTab; label: string }[] = [
   { value: 'source', label: '来源' },
   { value: 'project', label: '项目' },
 ]
+
+/** 主表五个可下钻维度在抽屉标题里的名字（与页签标签同一套说法）。 */
+export const DRILL_DIMENSION_LABELS: Record<StatsDrillDimension, string> = {
+  'provider-model': '厂商 / 模型',
+  model: '模型',
+  provider: '厂商',
+  source: '来源',
+  project: '项目',
+}
+
+/** 抽屉子视图的标签。`records` 是调用明细，不是分布维度。 */
+export const DRILL_SPLIT_LABELS: Record<StatsDrillSplitBy, string> = {
+  user: '按人员',
+  project: '按项目',
+  model: '按模型',
+  provider: '按厂商',
+  source: '按来源',
+  records: '调用明细',
+}
+
+/** 抽屉内子视图表格第一列的列头（不是「维度」这种泛称）。 */
+export const DRILL_SPLIT_COLUMN_LABELS: Record<
+  Exclude<StatsDrillSplitBy, 'records'>,
+  string
+> = {
+  user: '人员',
+  project: '项目',
+  model: '模型',
+  provider: '厂商',
+  source: '来源',
+}
+
+export interface DrillSplitOption {
+  value: StatsDrillSplitBy
+  label: string
+  columnLabel: string
+}
+
+/**
+ * 某个固定维度的允许子视图 = **共用** shared 的 `STATS_DRILL_SPLITS` 矩阵，
+ * 这里只补页面标签与顺序，不再另写一份「谁能拆谁」的判断。
+ */
+export function drillSplitOptions(
+  dimension: StatsDrillDimension,
+): DrillSplitOption[] {
+  return STATS_DRILL_SPLITS[dimension].map((value) => ({
+    value,
+    label: DRILL_SPLIT_LABELS[value],
+    columnLabel:
+      value === 'records' ? '调用明细' : DRILL_SPLIT_COLUMN_LABELS[value],
+  }))
+}
+
+/** 抽屉标题：维度名 + 主表同一份显示文本；带 `/` 的值完整保留。 */
+export function drillTitleFor(
+  dimension: StatsDrillDimension,
+  value: string,
+): string {
+  return `用量下钻 · ${DRILL_DIMENSION_LABELS[dimension]} · ${value}`
+}
+
+/**
+ * 分布的稳定行键：有服务端 selector 时优先用它（维度 + 不透明值），旧服务端
+ * 没有 selector 时退回既有 `key`。⚠️ 不能由前端把 `key` 拆成身份。
+ */
+export function breakdownRowKey(row: BreakdownRow): string {
+  return row.selector
+    ? `${row.selector.dimension}\u0000${row.selector.value}`
+    : row.key
+}
+
+/**
+ * 抽屉内分布子视图的行显示函数。
+ *
+ * ★ 人员行的服务端 `label` 只是姓名，不能把 UUID 键直接当人名 ——
+ *   沿用 `identityLabel()`（label + 当前分组 + 短 ID 同名消歧），与人员排行同一规则。
+ * ★ 来源仍只翻译展示名，查询 / 下钻用的原值不在这里改写。
+ */
+export function drillSplitRowLabelOf(
+  split: Exclude<StatsDrillSplitBy, 'records'>,
+): ((row: BreakdownRow) => string) | undefined {
+  if (split === 'user') return identityLabel
+  return breakdownRowLabelOf(split)
+}
 
 /**
  * 来源的**展示名**。

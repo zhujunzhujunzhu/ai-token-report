@@ -20,6 +20,11 @@ const props = defineProps<{
   loading?: boolean
   /** 分组候选目录（看板接口给的），把 `group_ids` 翻成名字供人读。 */
   groups: StatsGroupOption[]
+  /**
+   * 是否显示归一化后的「项目」列（下钻抽屉需要；主明细页保持原样）。
+   * 值来自服务端 `RecordRow.project`，旧服务端缺字段时只显示占位，绝不拿 cwd 重算。
+   */
+  showProject?: boolean
 }>()
 defineEmits<{ page: [value: number] }>()
 /** 费用列只在服务端下发了 `cost` 时出现（无 `cost:read` 时字段整个缺席）。 */
@@ -111,6 +116,17 @@ const recordSource = (row: RecordRow): string => sourceLabel(row.source)
       <template #default="{ row }">
         {{ row.model }}<span v-if="row.modelRaw" class="muted">（{{ row.modelRaw }}）</span>
       </template>
+    </el-table-column>
+    <!-- 归一化项目名由服务端算好；原始 cwd 仍在展开区的「项目目录」里。 -->
+    <el-table-column
+      v-if="showProject"
+      prop="project"
+      label="项目"
+      min-width="160"
+      show-overflow-tooltip
+      sortable
+    >
+      <template #default="{ row }">{{ row.project ?? '—' }}</template>
     </el-table-column>
     <!--
       ★ 来源（v9）：明细逐条显示「这条用量是哪个客户端写的」。

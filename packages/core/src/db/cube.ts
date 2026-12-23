@@ -9,6 +9,7 @@ import { toDayKey, toHourKey, toHourOfDay, dayKindOf } from '../aggregate.js'
 import type { PortalStore } from './portal-connection.js'
 import { cubeHourSql } from './portal-schema-v15.js'
 import { buildWhere, type QueryFilter, type SqlQuery } from './query.js'
+import { portalDialect } from './dialect.js'
 
 export const CUBE_HOUR_MS = 3_600_000
 export function cubeVersionKey(): string {
@@ -133,6 +134,7 @@ export async function cubeAvailable(store: PortalStore): Promise<boolean> {
  * 失效小时的集合在该 SQL 快照内读取，故不会把旧汇总和新事实重复计算或漏掉。
  */
 export function cubeQuery(query: SqlQuery, kind: PortalStore['kind'], filter: QueryFilter, prices: readonly ModelPrice[], options: { rows?: boolean; withRemainders?: boolean } = {}): SqlQuery {
+  const dialect = portalDialect(kind)
   const hot = new Set<number>()
   const since = filter.sinceMs ?? 0
   const until = filter.untilMs ?? Number.MAX_SAFE_INTEGER
@@ -149,9 +151,21 @@ export function cubeQuery(query: SqlQuery, kind: PortalStore['kind'], filter: Qu
   const projection = fields ? fields + ', ' : ''
   // 来源与稳定身份直接下推，让人员小范围查询命中汇总索引。
   // provider / model 仍由原查询的归一化表达式筛，不能误用原值过滤展示名。
-  const pushed = buildWhere({ ...filter, providers: undefined, models: undefined })
+  // ⚠️ provider / model / provider-model 的筛选（子串与新的 exact 条件）都
+  //    必须由**外层原查询的归一化表达式**在 usage_read 的原始列上求值 ——
+  //    不能下推到 usage_read 里按原值比较显示名（那会静默筛空/筛错）。
+  //    source 与已解析的 cwd 白名单可直接下推（usage_read 暴露这两个原始列）。
+  const pushedFilter: QueryFilter = {
+    ...filter,
+    providers: undefined,
+    models: undefined,
+    exactProvider: undefined,
+    exactModel: undefined,
+    exactProviderModel: undefined,
+  }
+  const pushed = buildWhere(pushedFilter, undefined, dialect)
   const predicate = pushed.sql ? pushed.sql.slice(' WHERE '.length) : ''
-  const hotPushed = buildWhere({ ...filter, sinceMs: undefined, untilMs: undefined, providers: undefined, models: undefined })
+  const hotPushed = buildWhere({ ...pushedFilter, sinceMs: undefined, untilMs: undefined }, undefined, dialect)
   const hotPredicate = hotPushed.sql ? hotPushed.sql.slice(' WHERE '.length) : ''
   const cleanPredicate = predicate.replace(/\bts\b/g, 'lo')
     .replace(/\breceived_at_ms\b/g, '(CASE WHEN legacy_only=1 THEN NULL ELSE 0 END)')

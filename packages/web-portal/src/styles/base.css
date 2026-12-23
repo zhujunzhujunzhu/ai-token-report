@@ -714,6 +714,81 @@ code {
   cursor: pointer;
 }
 /*
+ * 只有分析页用量分布表显式开启下钻：整行可点，首列另有键盘可达的 link 按钮。
+ * 行类名由 BreakdownTable 只在 clickable 且行带服务端 selector 时加；其它
+ * 复用场景（概览分组排行、人员详情）完全没有指针反馈。
+ */
+.breakdown-row-clickable {
+  cursor: pointer;
+}
+.breakdown-row-clickable:hover > td.el-table__cell {
+  background: #f7faff;
+}
+.breakdown-row-open {
+  height: auto;
+  min-height: 0;
+  padding: 0;
+  font-size: inherit;
+  font-weight: 500;
+  vertical-align: baseline;
+}
+/* 下钻抽屉：条件区 / 汇总 / 状态提示（正文拆在 DrilldownPanel 便于 SSR 验证）。 */
+.drill-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.drill-conditions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  color: #7c8aa0;
+  font-size: 13px;
+  line-height: 1.8;
+}
+.drill-conditions strong {
+  color: #5c6c82;
+  font-weight: 500;
+}
+.drill-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(138px, 1fr));
+  gap: 10px;
+}
+.drill-summary-item {
+  min-width: 0;
+  padding: 10px 12px;
+  background: #f6f8fc;
+  border-radius: 8px;
+}
+.drill-summary-label {
+  display: block;
+  color: #7c8aa0;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.drill-summary-value {
+  display: block;
+  color: #26354a;
+  font-size: 19px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.drill-summary-note {
+  display: block;
+  color: #9aa6b6;
+  font-size: 12px;
+  line-height: 1.5;
+}
+.drill-alert-actions {
+  margin-top: 8px;
+}
+.drill-refreshing {
+  margin: 0;
+  color: #7c8aa0;
+  font-size: 12px;
+}
+/*
  * 分组标签跟在姓名 / 维度名后面，用左间距把它们连成一组。
  *
  * ⚠️ 这两条刻意放在全局样式里而不是 SFC 的 `<style scoped>`：scoped 会给

@@ -389,6 +389,13 @@ describe('现状契约：GET /api/v1/stats/*', () => {
     expect(r.status).toBe(200)
   })
 
+  test('★ 用量下钻走同一 stats 通配：无 token 401，带 token 但缺下钻参数 → 400（不是 404）', async () => {
+    expect((await call(dept, 'GET', '/api/v1/stats/drilldown')).status).toBe(401)
+    const r = await call(dept, 'GET', '/api/v1/stats/drilldown', { headers: MEMBER })
+    expect(r.status).toBe(400)
+    expect(String(reason(r))).toContain('drill_dimension')
+  })
+
   test('未知子路径 → 404 且带上路径（便于排错）', async () => {
     const r = await call(dept, 'GET', '/api/v1/stats/nope', { headers: MEMBER })
     expect(r.status).toBe(404)

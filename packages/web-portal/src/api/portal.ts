@@ -19,11 +19,15 @@ import type {
   OverviewResponse,
   RecordsResponse,
   SeriesResponse,
+  StatsDrilldownResponse,
+  StatsDrillSelector,
+  StatsDrillSplitBy,
   StatsGroupsResponse,
   StatsMembersResponse,
   StatsProvidersResponse,
   StatsProjectsResponse,
   StatsSourcesResponse,
+  StatsWindow,
 } from '@ai-token-report/shared'
 
 import type { TrendDepth } from '../utils/trendDepth.js'
@@ -83,6 +87,25 @@ export interface PortalFilter {
    *   所以两个分组筛出来的合计大于全量合计是**定义**，不是重复计数。
    */
   groups?: string[]
+}
+
+/**
+ * 把主表响应给出的绝对时间窗写入一份基础筛选：去掉具名 `period`，只保留
+ * 服务端已经解析好的 `from` / `to`（null 表示该侧无界，直接省略）。
+ *
+ * ★ 下钻的意义就在于别让服务端按第二次 `now` 重新解释 `today` / `last7d`：
+ *   同一个响应里的 `window` 与 rows 同源，后续请求必须原样复用它。
+ */
+export function withAbsoluteWindow(
+  filter: PortalFilter,
+  window: StatsWindow,
+): PortalFilter {
+  const { period: _period, from: _from, to: _to, ...rest } = filter
+  return {
+    ...rest,
+    ...(window.from !== null ? { from: window.from } : {}),
+    ...(window.to !== null ? { to: window.to } : {}),
+  }
 }
 
 /** 把筛选条件拼成查询串（省略空值，避免发出 `?provider=` 这种噪声）。 */
@@ -235,6 +258,40 @@ export function fetchBreakdown(
 ): Promise<ApiResult<BreakdownResponse>> {
   return request<BreakdownResponse>(
     `/api/v1/stats/breakdown?${toQuery(filter)}&by=${by}`,
+  )
+}
+
+/** 抽屉内调用明细每页条数（独立于主明细页的 PAGE_SIZE）。 */
+export const DRILLDOWN_RECORD_PAGE_SIZE = 20
+
+/**
+ * 用量分布行下钻（`GET /api/v1/stats/drilldown`）。
+ *
+ * 一次请求只算一个 split；汇总、当前拆分 / 明细都来自服务端同一次计算。
+ * ★ 筛选条件全部继承，但**绝不再发 `period`**：时间只认主表响应里给出的
+ *   绝对 `window.from` / `window.to`。`selector` 是服务端下发的不透明值，
+ *   原样回传，不 trim、不拆 `/`、不按展示文本改写。
+ */
+export function fetchDrilldown(
+  filter: PortalFilter,
+  selector: StatsDrillSelector,
+  window: StatsWindow,
+  splitBy: StatsDrillSplitBy,
+  page = 1,
+): Promise<ApiResult<StatsDrilldownResponse>> {
+  const params = new URLSearchParams(
+    toQuery(withAbsoluteWindow(filter, window)),
+  )
+  params.set('drill_dimension', selector.dimension)
+  params.set('drill_value', selector.value)
+  params.set('split_by', splitBy)
+  if (splitBy === 'records') {
+    const safePage = Number.isFinite(page) ? Math.max(1, Math.trunc(page)) : 1
+    params.set('limit', String(DRILLDOWN_RECORD_PAGE_SIZE))
+    params.set('offset', String((safePage - 1) * DRILLDOWN_RECORD_PAGE_SIZE))
+  }
+  return request<StatsDrilldownResponse>(
+    `/api/v1/stats/drilldown?${params.toString()}`,
   )
 }
 

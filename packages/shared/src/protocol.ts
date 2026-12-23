@@ -393,9 +393,97 @@ export interface SeriesResponse {
   stack?: SeriesStack
 }
 
+// ─────────────────────────────────────────────────────────────
+// 用量分布行下钻（GET /api/v1/stats/drilldown）
+// ─────────────────────────────────────────────────────────────
+
+/**
+ * 可被精确下钻的五个等值维度。
+ *
+ * ⚠️ `user` / `group` / `day` / `hour` 刻意不在这里：它们的行键不是可直接等值
+ *    回传的精确条件（人员身份有三分支、分组多对多、时间是派生桶）。前端不得
+ *    从这些行的 key / label 反推下钻条件。
+ */
+export type StatsDrillDimension = 'provider-model' | 'model' | 'provider' | 'source' | 'project'
+
+/**
+ * 服务端下发的结构化下钻身份，前端**原样回传**。
+ *
+ * 🚨 `value` 不是展示文本，也不能由前端拆 `/` 得到：`provider-model` 的
+ *    value 是归一化 `provider + "/" + model` 的**完整拼接键**（两个名字本身都
+ *    可以带 `/`，且不同 pair 可能拼成同一个键被合并成一行）。原样回传才能
+ *    覆盖该行的全部事件、保持与主表同一归组口径。
+ */
+export interface StatsDrillSelector {
+  dimension: StatsDrillDimension
+  /** 不透明精确值；原样比较，不 trim、不折叠大小写、不拆逗号、不拆 `/`。 */
+  value: string
+}
+
+/** 抽屉内允许的子视图。`records` = 服务端分页的调用明细。 */
+export type StatsDrillSplitBy = 'user' | 'project' | 'model' | 'provider' | 'source' | 'records'
+
+/**
+ * 每个主表页签允许的下钻子视图（顺序即页面展示顺序）。
+ *
+ * ★ 被固定的维度不重复出现；`group` 多对多展开会让各组之和大于总量，不进拆分。
+ * 服务端校验 `split_by` 与前端列子视图共用这一份矩阵。
+ */
+export const STATS_DRILL_SPLITS = {
+  'provider-model': ['user', 'project', 'source', 'records'],
+  model: ['user', 'project', 'provider', 'source', 'records'],
+  provider: ['user', 'project', 'model', 'source', 'records'],
+  source: ['user', 'project', 'provider', 'model', 'records'],
+  project: ['user', 'provider', 'model', 'source', 'records'],
+} as const
+
+/** 一次查询实际生效的绝对时间窗（含端点；null = 该侧无界）。 */
+export interface StatsWindow {
+  from: number | null
+  to: number | null
+  /** 服务端解析出的人话口径；前端只展示，不重算。 */
+  label: string
+}
+
+/** 下钻汇总：字段与主表分布行同列，不混入会话数 / 未归属占比等额外面。 */
+export interface StatsDrillSummary {
+  totalTokens: number
+  inputTokens: number
+  outputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  calls: number
+  cacheHitRate: number
+  /** 只有 `cost:read` 才出现；未计价 ≠ 0，多币种不换算不相加。 */
+  cost?: StatsCostTotals
+}
+
+/**
+ * `GET /api/v1/stats/drilldown` 的响应。
+ *
+ * ★ 一次请求只算一个 split：`split_by === 'records'` 时给 `records`，否则给
+ *   `rows`。`summary`、`rows` 或 `records` 来自同一会话、同一有效 filter 与
+ *   同一查看者规则；`window` 原样回显本次请求实际应用的绝对窗口。
+ */
+export interface StatsDrilldownResponse {
+  selector: StatsDrillSelector
+  split_by: StatsDrillSplitBy
+  summary: StatsDrillSummary
+  /** `split_by !== 'records'` 时总是存在（无数据为 []）。 */
+  rows?: BreakdownRow[]
+  /** `split_by === 'records'` 时总是存在；与 `/api/v1/stats/records` 同形状。 */
+  records?: RecordsResponse
+  window: StatsWindow
+}
+
 /** 分组排行的一行。 */
 export interface BreakdownRow {
   key: string
+  /**
+   * 仅五个等值维度（`provider-model` / `model` / `provider` / `source` /
+   * `project`）产生。旧服务端缺失时行不可下钻，不得从 `key` / `label` 反推。
+   */
+  selector?: StatsDrillSelector
   label?: string
   member_id?: string | null
   /** 该人员当前所属的全部分组名；分组维度的行本身没有它。 */
@@ -415,6 +503,13 @@ export interface BreakdownRow {
 export interface BreakdownResponse {
   by: GroupBy
   rows: BreakdownRow[]
+  /**
+   * 本次请求实际解析的绝对窗口（与 rows 同一次响应）。
+   *
+   * 新服务端对 `/breakdown` **总是下发**；TypeScript 可选只为兼容旧服务端 /
+   * 旧响应。新前端在 `window` 与行的 `selector` 同时存在时才启用下钻。
+   */
+  window?: StatsWindow
 }
 
 /** 明细表一行（供分页表格）。 */
@@ -476,6 +571,11 @@ export interface RecordRow {
   cacheReadTokens: number
   cacheWriteTokens: number
   cwd: string | null
+  /**
+   * 归一化后的项目名（与 `by=project` 同一 `#projectOf` 口径；无 cwd 为
+   * `(unknown)`）。旧服务端可能没有该字段，前端不得自行从 cwd 重算。
+   */
+  project?: string
   /**
    * 这一条事件的费用。
    *

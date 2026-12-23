@@ -8,6 +8,7 @@
  * | `/api/v1/stats/overview` | 部门总览卡片（含**未归属占比**） |
  * | `/api/v1/stats/series?bucket=day\|hour[&stack=user\|model][&stack_top=8\|20\|all]` | 部门趋势 |
  * | `/api/v1/stats/breakdown?by=user\|group\|model\|provider\|project\|…` | ★ **人员排行 / 分组排行** |
+ * | `/api/v1/stats/drilldown?drill_dimension&drill_value&split_by` | ★ **用量分布行精确下钻**（summary + 当前一个 split 或分页明细） |
  * | `/api/v1/stats/records?limit&offset` | 明细（分页） |
  * | `/api/v1/stats/groups` | ★ **分组候选项**（筛选下拉用） |
  * | `/api/v1/stats/members` | ★ **人员候选项**（筛选下拉用；带当前分组 ID） |
@@ -57,6 +58,7 @@
 
 import {
   EVENT_TABLE,
+  DrillScopeTooLargeError,
   distinctCwdsQuery,
   loadProjectAliases,
   loadProviderAliases,
@@ -64,6 +66,7 @@ import {
   openPortalStore,
   resolvePortalTarget,
   type CostTotals,
+  type QueryGroupRow,
   type PortalRecordRow,
   type PortalStackSeries,
   type PortalStatsSession,
@@ -71,7 +74,7 @@ import {
   type PortalTarget,
   type QueryFilter,
 } from '@ai-token-report/core/db'
-import { derive, registeredSources, resolveRange } from '@ai-token-report/core'
+import { derive, registeredSources, resolveRange, type TokenCounts } from '@ai-token-report/core'
 import {
   cacheHitRate,
   computeTotal,
@@ -82,6 +85,7 @@ import {
   SERIES_STACK_MERGED_KEY,
   UNATTRIBUTED_USER,
   type BreakdownResponse,
+  type BreakdownRow,
   type Bucket,
   type DiagnosticsResponse,
   type GroupBy,
@@ -93,6 +97,11 @@ import {
   type SeriesStackBy,
   type SeriesStackItem,
   type StatsCostTotals,
+  type StatsDrillDimension,
+  type StatsDrillSelector,
+  type StatsDrillSplitBy,
+  type StatsDrillSummary,
+  type StatsDrilldownResponse,
   type StatsGroupOption,
   type StatsGroupsResponse,
   type StatsMemberOption,
@@ -101,6 +110,8 @@ import {
   type StatsProvidersResponse,
   type StatsProjectsResponse,
   type StatsSourcesResponse,
+  type StatsWindow,
+  STATS_DRILL_SPLITS,
 } from '@ai-token-report/shared'
 
 import type { CredentialStore } from './credentials.js'
@@ -264,6 +275,77 @@ function emptyCost(session: PortalStatsSession): StatsCostTotals {
 }
 
 /**
+ * `groups()` 的行 + `costByGroup()` 的金额 → 线上 `BreakdownRow`。
+ *
+ * ★ `/breakdown` 与 `/drilldown` 的拆分行**共用这一份映射**：字段一致、
+ *   费用缺席 / 未计价语义一致，且 `selector` 只给五个等值维度。各写一份
+ *   迟早分叉（多一个字段 / 少一个 selector），而且不会报错。
+ */
+function breakdownRowsOf(
+  by: GroupBy,
+  groupRows: readonly QueryGroupRow[],
+  costs: ReadonlyMap<string, CostTotals>,
+  session: PortalStatsSession,
+): BreakdownRow[] {
+  return groupRows.map((row) => ({
+    key: row.key,
+    // ★ 只给五个等值维度：`user/group/day/hour` 的行键不是可直接回传的精确
+    //   条件；不得从 key / label 反推。值就是该行分组表达式 / 解析器的结果。
+    ...(isStatsDrillDimension(by) ? { selector: { dimension: by, value: row.key } } : {}),
+    ...(row.attributionStatus ? {
+      label: row.label,
+      member_id: row.memberId ?? null,
+      // ★ 人员排行里带上他**当前**所属的全部分组名（多对多，未分组 = 空数组）。
+      //   只有人员维度有此字段：`by=group` 的行本身就是分组，不需要再列一遍。
+      ...(row.groupNames ? { group_names: row.groupNames } : {}),
+      attribution_status: row.attributionStatus,
+    } : {}),
+    totalTokens: row.counts.total,
+    inputTokens: row.counts.input,
+    outputTokens: row.counts.output,
+    cacheReadTokens: row.counts.cacheRead,
+    cacheWriteTokens: row.counts.cacheWrite,
+    calls: row.counts.calls,
+    cacheHitRate: cacheHitRate({ input: row.counts.input, cacheRead: row.counts.cacheRead }),
+    // 无 `cost:read` 时 `costs` 是空表 → 字段不下发（不是 0）。
+    ...(costs.size === 0 ? {} : { cost: costs.get(row.key) ?? emptyCost(session) }),
+  }))
+}
+
+/**
+ * 下钻汇总：只含主表分布行的列（不含 sessions / 未归属占比等额外面）。
+ *
+ * `cost` 只在 `costTotals()` 非 null（即 `cost:read` + `withCost=true`）时出现；
+ * `StatsDrillSummary.cost` 的形状是 `StatsCostTotals`，所以不把总览才用的
+ * `unpricedTargets` 混进来（未计价仍由 `unpricedTokens / unpricedRate` 表达）。
+ */
+function drillSummaryOf(
+  counts: TokenCounts,
+  cost: Awaited<ReturnType<PortalStatsSession['costTotals']>>,
+): StatsDrillSummary {
+  return {
+    totalTokens: counts.total,
+    inputTokens: counts.input,
+    outputTokens: counts.output,
+    cacheReadTokens: counts.cacheRead,
+    cacheWriteTokens: counts.cacheWrite,
+    calls: counts.calls,
+    cacheHitRate: cacheHitRate({ input: counts.input, cacheRead: counts.cacheRead }),
+    ...(cost === null ? {} : {
+      cost: {
+        costs: cost.costs,
+        pricedTokens: cost.pricedTokens,
+        unpricedTokens: cost.unpricedTokens,
+        totalTokens: cost.totalTokens,
+        pricedRate: cost.pricedRate,
+        unpricedRate: cost.unpricedRate,
+        pricing: cost.pricing,
+      },
+    }),
+  }
+}
+
+/**
  * 可用的分组维度（协议里的 `GroupBy`）。
  *
  * ★ 是**列表而不是 switch 的兜底**：新增维度时忘记改这里会得到 400，
@@ -289,6 +371,19 @@ const GROUP_BYS: readonly GroupBy[] = [
 /** 明细分页上限。给足但不放任：单页 2000 行已远超任何人会看的量。 */
 const MAX_RECORDS_LIMIT = 2000
 const DEFAULT_RECORDS_LIMIT = 100
+
+/** 可被精确下钻的五个等值维度（与 shared 的 `StatsDrillDimension` 同值域）。 */
+const DRILL_DIMENSIONS: readonly StatsDrillDimension[] = [
+  'provider-model',
+  'model',
+  'provider',
+  'source',
+  'project',
+]
+
+function isStatsDrillDimension(value: string): value is StatsDrillDimension {
+  return (DRILL_DIMENSIONS as readonly string[]).includes(value)
+}
 
 /**
  * 堆叠趋势**默认**最多画这么多层，其余的合并成「其余 N 个」。
@@ -440,6 +535,15 @@ export class StatsRoute {
     const window = parseWindow(params)
     if ('error' in window) return { status: 400, body: { ok: false, reason: window.error } }
 
+    // `/drilldown` 的下钻参数也是**参数**：必须在 400 与数据范围 403 的既有顺序里
+    // 先校验完（并且 `period` 必须拒收 —— 下钻只能复用主表给出的绝对窗口）。
+    let drill: ParsedDrilldown | undefined
+    if (sub === 'drilldown') {
+      const parsed = parseDrilldown(params)
+      if ('error' in parsed) return { status: 400, body: { ok: false, reason: parsed.error } }
+      drill = parsed
+    }
+
     // ── 2.5 数据范围（🚨 非管理员一律只看本人，见模块注释）──────────
     // ★ 放在参数解析**之后**：非法参数照旧回 400，不要让它变成 403。
     //   收窄的结果只喂给取数层，`window`（时间窗标签）保持不变。
@@ -464,9 +568,15 @@ export class StatsRoute {
       const viewerId = 'memberId' in auth.viewer ? auth.viewer.memberId : undefined
       // 🚨 权限在这里转成**一个布尔**，core 不认权限概念。
       //   没有 `cost:read` 时金额**根本没被计算过** —— 不是「算完再丢掉」。
-      session = await openPortalStats(this.#target, filter, (store) => loadProviderAliases(store, viewerId), hasCostRead(auth.viewer), (store) => loadProjectAliases(store, viewerId))
+      session = await openPortalStats(
+        this.#target, filter,
+        (store) => loadProviderAliases(store, viewerId), hasCostRead(auth.viewer),
+        (store) => loadProjectAliases(store, viewerId),
+        drill?.selector,
+      )
     } catch (err) {
       if (isIdentityViewRequired(err)) return { status: 409, body: { ok: false, code: 'identity_view_required', reason: err.message } }
+      if (err instanceof DrillScopeTooLargeError) return { status: 400, body: { ok: false, code: err.code, reason: err.message } }
       if (this.#identityStore) return { status: 503, body: { ok: false, reason: '统计数据库暂时不可用，请稍后重试' } }
       // 上报库打不开（含 schema 版本不符：**绝不自动重建**）→ 500。
       // 这里没有「降级直扫」这条退路：上报库是全员数据的唯一副本，
@@ -482,7 +592,9 @@ export class StatsRoute {
         case 'series':
           return await this.#series(session, params)
         case 'breakdown':
-          return await this.#breakdown(session, params)
+          return await this.#breakdown(session, params, window)
+        case 'drilldown':
+          return await this.#drilldown(session, drill!, window)
         case 'records':
           return await this.#records(session, params)
         case 'diagnostics':
@@ -494,6 +606,7 @@ export class StatsRoute {
       }
     } catch (err) {
       if (isIdentityViewRequired(err)) return { status: 409, body: { ok: false, code: 'identity_view_required', reason: err.message } }
+      if (err instanceof DrillScopeTooLargeError) return { status: 400, body: { ok: false, code: err.code, reason: err.message } }
       if (this.#identityStore) return { status: 503, body: { ok: false, reason: '统计数据库暂时不可用，请稍后重试' } }
       return { status: 500, body: { ok: false, reason: `查询失败: ${msg(err)}` } }
     } finally {
@@ -556,7 +669,11 @@ export class StatsRoute {
   }
 
   /** `GET /api/v1/stats/breakdown?by=...` */
-  async #breakdown(session: PortalStatsSession, params: URLSearchParams): Promise<StatsRouteResult> {
+  async #breakdown(
+    session: PortalStatsSession,
+    params: URLSearchParams,
+    window: ParsedWindow,
+  ): Promise<StatsRouteResult> {
     const by = (params.get('by') ?? 'user') as GroupBy
     if (!GROUP_BYS.includes(by)) {
       return {
@@ -579,28 +696,71 @@ export class StatsRoute {
       session.groups(by),
     ])
 
-    const rows = groupRows.map((row) => ({
-      key: row.key,
-      ...(row.attributionStatus ? {
-        label: row.label,
-        member_id: row.memberId ?? null,
-        // ★ 人员排行里带上他**当前**所属的全部分组名（多对多，未分组 = 空数组）。
-        //   只有人员维度有此字段：`by=group` 的行本身就是分组，不需要再列一遍。
-        ...(row.groupNames ? { group_names: row.groupNames } : {}),
-        attribution_status: row.attributionStatus,
-      } : {}),
-      totalTokens: row.counts.total,
-      inputTokens: row.counts.input,
-      outputTokens: row.counts.output,
-      cacheReadTokens: row.counts.cacheRead,
-      cacheWriteTokens: row.counts.cacheWrite,
-      calls: row.counts.calls,
-      cacheHitRate: cacheHitRate({ input: row.counts.input, cacheRead: row.counts.cacheRead }),
-      // 无 `cost:read` 时 `costs` 是空表 → 字段不下发（不是 0）。
-      ...(costs.size === 0 ? {} : { cost: costs.get(row.key) ?? emptyCost(session) }),
-    }))
+    const body: BreakdownResponse = {
+      by,
+      rows: breakdownRowsOf(by, groupRows, costs, session),
+      // ★ 与 rows 来自同一次 parseWindow：打开抽屉时前端把绝对边界带给 drilldown，
+      //   不再按第二次 now 重新解释具名周期。
+      window: statsWindowOf(window),
+    }
+    return { status: 200, body }
+  }
 
-    const body: BreakdownResponse = { by, rows }
+  /**
+   * `GET /api/v1/stats/drilldown` —— 五个等值维度的精确下钻。
+   *
+   * 一次请求只算一个 split；`summary`、`rows` 或 `records` 来自**同一个**
+   * `PortalStatsSession` 与同一有效 filter（base filter AND selector）。
+   * selector 已由 `openPortalStats` 在加载查看者规则后合并进 filter：
+   * provider/model 等值用归一化表达式、project 用同一 `#projectOf` 解析的
+   * cwd 白名单、空集合恒假；`applyDataScope` 仍在此之前完成。
+   *
+   * 不在这里写任何口径公式：token 来自 session 的原始列求和，命中率只调
+   * `shared/metrics.ts` 的 `cacheHitRate()`，金额沿用既有费用聚合并按
+   * `cost:read` 的 `withCost` 开关决定是否计算（无权限时 `cost` 缺席）。
+   */
+  async #drilldown(
+    session: PortalStatsSession,
+    drill: ParsedDrilldown,
+    window: ParsedWindow,
+  ): Promise<StatsRouteResult> {
+    const { selector, splitBy } = drill
+    if (splitBy === 'records') {
+      const limit = drill.limit ?? DEFAULT_RECORDS_LIMIT
+      const offset = drill.offset ?? 0
+      const [counts, cost, page] = await Promise.all([
+        session.totals(),
+        session.costTotals(),
+        session.records(limit, offset),
+      ])
+      const body: StatsDrilldownResponse = {
+        selector,
+        split_by: splitBy,
+        summary: drillSummaryOf(counts, cost),
+        records: {
+          total: page.total,
+          limit,
+          offset,
+          rows: page.rows.map(toRecordRow),
+        },
+        window: statsWindowOf(window),
+      }
+      return { status: 200, body }
+    }
+
+    const [counts, costTotal, costs, groupRows] = await Promise.all([
+      session.totals(),
+      session.costTotals(),
+      session.costByGroup(splitBy),
+      session.groups(splitBy),
+    ])
+    const body: StatsDrilldownResponse = {
+      selector,
+      split_by: splitBy,
+      summary: drillSummaryOf(counts, costTotal),
+      rows: breakdownRowsOf(splitBy, groupRows, costs, session),
+      window: statsWindowOf(window),
+    }
     return { status: 200, body }
   }
 
@@ -1182,6 +1342,9 @@ const KNOWN_SUBS: readonly string[] = [
   'overview',
   'series',
   'breakdown',
+  // ★ 用量分布行精确下钻：一次只算一个 split（summary + rows 或 records），
+  //   全部复用同一个统计会话 / 有效 filter / 查看者规则与费用门禁。
+  'drilldown',
   'records',
   'groups',
   'members',
@@ -1362,6 +1525,9 @@ function toRecordRow(row: PortalRecordRow): RecordRow {
     cacheReadTokens: row.cacheRead,
     cacheWriteTokens: row.cacheWrite,
     cwd: row.cwd,
+    // 归一化项目名由 core 用与 `by=project` 同一个 `#projectOf` 算好；
+    // 原始 cwd 保留在上一行供展开区核对，前端不得自己从 cwd 再算一遍。
+    project: row.project,
     // 逐条的金额：`currency: null` = 这一条没配上价（**不是 0 元**）。
     // 有权限时字段恒在（哪怕未计价），所以页面可以「按这个字段是否存在」决定
     // 要不要显示金额列 —— 不需要自己也去判一次权限。
@@ -1380,6 +1546,74 @@ interface ParsedWindow {
   untilMs?: number
   label: string
   filter: QueryFilter
+}
+
+interface ParsedDrilldown {
+  selector: StatsDrillSelector
+  splitBy: StatsDrillSplitBy
+  /** 仅 `splitBy === 'records'` 时有意义（默认 100 / 0）。 */
+  limit?: number
+  offset?: number
+}
+
+/** 本次请求实际生效的绝对时间窗（`window` 回显与 `/breakdown.window` 共用）。 */
+function statsWindowOf(window: ParsedWindow): StatsWindow {
+  return { from: window.sinceMs ?? null, to: window.untilMs ?? null, label: window.label }
+}
+
+/**
+ * `GET /api/v1/stats/drilldown` 的参数校验。
+ *
+ * 规则与既有 stats 参数一致：**未知/非法取值回 400，不静默兜底**；
+ * 值不存在不是参数错误（后续会 200 + 零结果）。`drill_value` 是**不透明**
+ * 精确值：不 trim、不拆逗号、不拆 `/`、不折叠大小写。
+ *
+ * ⚠️ `period` 必须拒收：下钻只复用主表响应带出的绝对 `from/to`，不能在这里
+ *    按第二次 `now` 重新解释「最近 7 天」之类的具名周期。
+ */
+function parseDrilldown(params: URLSearchParams): ParsedDrilldown | { error: string } {
+  if (params.has('period')) {
+    return { error: 'drilldown 不接受 period，请传主表已解析的绝对 from / to' }
+  }
+  const dimensions = params.getAll('drill_dimension')
+  if (dimensions.length !== 1 || !isStatsDrillDimension(dimensions[0]!)) {
+    return { error: `drill_dimension 必填、只能出现一次，且必须是 ${DRILL_DIMENSIONS.join(' | ')} 之一` }
+  }
+  const dimension = dimensions[0]!
+  const values = params.getAll('drill_value')
+  if (values.length !== 1 || values[0] === '') {
+    return { error: 'drill_value 必填、非空，且只能出现一次' }
+  }
+  const value = values[0]!
+  const splitRaw = params.getAll('split_by')
+  if (splitRaw.length > 1) return { error: 'split_by 只能出现一次' }
+  const requestedSplit = splitRaw.length === 1 ? splitRaw[0]! : 'user'
+  const allowed = STATS_DRILL_SPLITS[dimension] as readonly string[]
+  if (!allowed.includes(requestedSplit)) {
+    return { error: `split_by "${requestedSplit}" 不适用于 ${dimension}；可选: ${allowed.join(' | ')}` }
+  }
+  const splitBy = requestedSplit as StatsDrillSplitBy
+
+  if (splitBy !== 'records') {
+    // 分页只对调用明细有意义：其它 split 带着 limit/offset 多半是调用方
+    // 以为服务端分页了 —— 必须 400，不能静默忽略、让人以为只取了这一页。
+    if (params.has('limit') || params.has('offset')) {
+      return { error: 'limit / offset 仅在 split_by=records 时支持' }
+    }
+    return { selector: { dimension, value }, splitBy }
+  }
+
+  const rawLimit = intParam(params, 'limit')
+  const rawOffset = intParam(params, 'offset')
+  if (rawLimit === 'invalid') return { error: 'limit 需要是整数' }
+  if (rawOffset === 'invalid') return { error: 'offset 需要是整数' }
+  const limit = rawLimit ?? DEFAULT_RECORDS_LIMIT
+  const offset = rawOffset ?? 0
+  if (limit < 1 || limit > MAX_RECORDS_LIMIT) {
+    return { error: `limit 需要在 1~${MAX_RECORDS_LIMIT} 之间，收到 ${limit}` }
+  }
+  if (offset < 0) return { error: `offset 不能为负，收到 ${offset}` }
+  return { selector: { dimension, value }, splitBy, limit, offset }
 }
 
 /**

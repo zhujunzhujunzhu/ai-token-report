@@ -24,13 +24,21 @@
  *   有效范围，关键词**刻意留着** —— 它就写在搜索框里看得见，静默清掉使用者
  *   刚敲进去的字才是更糟的那种意外。
  */
-import { ElInput, ElPagination, ElTable, ElTableColumn, ElTag } from 'element-plus'
+import {
+  ElButton,
+  ElInput,
+  ElPagination,
+  ElTable,
+  ElTableColumn,
+  ElTag,
+} from 'element-plus'
 import { Search } from '@element-plus/icons-vue'
 import { computed, ref, watch } from 'vue'
 import type { BreakdownRow } from '@ai-token-report/shared'
 import { formatCount, formatPercent } from '../utils/format.js'
 import { UNPRICED_TEXT, costText, unpricedText } from '../utils/cost.js'
 import { BREAKDOWN_PAGE_SIZE, breakdownViewOf } from '../utils/breakdownView.js'
+import { breakdownRowKey } from '../types/portal.js'
 const props = defineProps<{
   rows: BreakdownRow[]
   /** 行显示名；缺省显示 `row.key`。 */
@@ -45,7 +53,13 @@ const props = defineProps<{
    *   区别，这里不另起一套说法。
    */
   dimensionLabel?: string
+  /**
+   * 只允许用量分析的五个页签显式开启行下钻；默认关闭，概览分组排行与
+   * 人员详情抽屉复用时行为不变。行没有服务端 selector 时即使开启也不可点。
+   */
+  clickable?: boolean
 }>()
+const emit = defineEmits<{ 'row-select': [row: BreakdownRow] }>()
 const showCost = computed(() => props.rows.some((row) => row.cost))
 /**
  * 关键词与页码（1 起）。
@@ -101,6 +115,18 @@ const emptyText = computed(() =>
  */
 const rowBreakdown = (row: unknown): BreakdownRow => row as BreakdownRow
 const sortLabelOf = (row: BreakdownRow): string => props.labelOf?.(row) ?? row.key
+/** 整行可点只对显式开启且带服务端 selector 的行生效（旧服务端不启用）。 */
+function canSelect(row: BreakdownRow): boolean {
+  return props.clickable === true && !!row.selector
+}
+function onRowClick(row: unknown): void {
+  const value = rowBreakdown(row)
+  if (!canSelect(value)) return
+  emit('row-select', value)
+}
+function rowClassName({ row }: { row: unknown }): string {
+  return canSelect(rowBreakdown(row)) ? 'breakdown-row-clickable' : ''
+}
 </script>
 <template>
   <!--
@@ -127,12 +153,23 @@ const sortLabelOf = (row: BreakdownRow): string => props.labelOf?.(row) ?? row.k
   <p class="muted table-sort-hint">点击列标题可对当前页排序</p>
   <el-table
     :data="view.paged.rows"
-    row-key="key"
+    :row-key="breakdownRowKey"
     :empty-text="emptyText"
+    :row-class-name="rowClassName"
+    @row-click="onRowClick"
   >
     <el-table-column prop="key" :label="dimensionLabel ?? '维度'" min-width="220" show-overflow-tooltip sortable :sort-by="sortLabelOf">
       <template #default="{ row }">
-        <span>{{ labelOf ? labelOf(rowBreakdown(row)) : row.key }}</span>
+        <el-button
+          v-if="canSelect(rowBreakdown(row))"
+          link
+          type="primary"
+          class="breakdown-row-open"
+          :aria-label="`查看「${sortLabelOf(rowBreakdown(row))}」的用量下钻`"
+          @click.stop="emit('row-select', rowBreakdown(row))"
+          >{{ labelOf ? labelOf(rowBreakdown(row)) : row.key }}</el-button
+        >
+        <span v-else>{{ labelOf ? labelOf(rowBreakdown(row)) : row.key }}</span>
         <el-tag
           v-for="name in row.group_names ?? []"
           :key="name"

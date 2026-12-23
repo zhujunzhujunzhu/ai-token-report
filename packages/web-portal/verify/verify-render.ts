@@ -1045,6 +1045,340 @@ try {
   //   那与「页面要能让人核对单价」直接冲突 —— 于是它只会被删掉，而不是被满足。
   for (const term of ['消费金额', 'CNY', '¥', '充值余额', '80,642,909'])
     check(`统计页不包含金额或旧 mock：${term}`, !allHtml.includes(term))
+  // ── 用量分布行下钻 ────────────────────────────────────────────────────
+  // 1) 可点击能力默认关闭：只有显式 clickable 且行带服务端 selector 才有入口。
+  // Vue 开发模式 SSR 会原样输出模板注释，断言前先去掉，避免注释里的词把
+  // 「没有费用 / 没有按钮」这类否定断言误判；这与页面真实可见文本无关。
+  const stripHtmlComments = (html: string): string =>
+    html.replace(/<!--[\s\S]*?-->/g, '')
+  const collectColumnSlots = async (
+    component: Component,
+    props: Record<string, unknown>,
+  ): Promise<Array<{ label: string; slot: Slot | undefined }>> => {
+    const out: Array<{ label: string; slot: Slot | undefined }> = []
+    const app = createRenderApp({ render: () => h(component, props) })
+    app.mixin({
+      created() {
+        if (this.$options.name === 'ElTableColumn')
+          out.push({ label: String(this.$props.label), slot: this.$slots.default })
+      },
+    })
+    await renderToString(app)
+    return out
+  }
+  const renderColumnSlot = async (slot: Slot | undefined, row: unknown): Promise<string> =>
+    stripHtmlComments(
+      await renderToString(createSSRApp({ render: () => h('td', slot?.({ row })) })),
+    )
+  const drillableRow: BreakdownRow = {
+    ...modelRow,
+    key: 'acme',
+    selector: { dimension: 'provider', value: 'acme' },
+  }
+  const clickableCols = await collectColumnSlots(BreakdownTable, {
+    rows: [drillableRow],
+    clickable: true,
+  })
+  const clickableFirst = await renderColumnSlot(clickableCols[0]?.slot, drillableRow)
+  check(
+    '★ 仅显式开启 clickable 的分布表首列为行提供键盘可达按钮',
+    clickableFirst.includes('<button') &&
+      clickableFirst.includes('查看「acme」的用量下钻') &&
+      clickableFirst.includes('acme'),
+  )
+  const plainCols = await collectColumnSlots(BreakdownTable, { rows: [drillableRow] })
+  const plainFirst = await renderColumnSlot(plainCols[0]?.slot, drillableRow)
+  check(
+    '★ 未传 clickable（概览分组排行 / 人员详情）时没有新增按钮',
+    !plainFirst.includes('<button'),
+  )
+  const noSelectorCols = await collectColumnSlots(BreakdownTable, {
+    rows: [modelRow],
+    clickable: true,
+  })
+  const noSelectorFirst = await renderColumnSlot(noSelectorCols[0]?.slot, modelRow)
+  check(
+    '★ 旧服务端行没有 selector 时即使开启 clickable 也不可点',
+    !noSelectorFirst.includes('<button'),
+  )
+
+  // 2) 抽屉正文（el-drawer 外壳单独渲染）。所有状态都直接落在独立的 drill store 上，
+  //    不经过网络，也不改 dashboard 的主表数据。
+  const { useDrilldownStore } = await server.ssrLoadModule('/src/stores/drilldown.ts')
+  const { default: DrilldownPanel } = await server.ssrLoadModule('/src/components/DrilldownPanel.vue')
+  const { default: DrilldownDrawer } = await server.ssrLoadModule('/src/components/DrilldownDrawer.vue')
+  const { drillSplitOptions } = await server.ssrLoadModule('/src/types/portal.ts')
+  const drill = useDrilldownStore(pinia)
+  const drillWindow = { from: 1000, to: 2000, label: '最近 7 天（自然日）' }
+  const drillSummary = {
+    totalTokens: 1500,
+    inputTokens: 15,
+    outputTokens: 2,
+    cacheReadTokens: 1483,
+    cacheWriteTokens: 0,
+    calls: 3,
+    cacheHitRate: 0.943,
+  }
+  const drillUserRow: BreakdownRow = {
+    key: '00000000-0000-4000-8000-000000000002',
+    label: '张三',
+    member_id: '00000000-0000-4000-8000-000000000002',
+    group_names: ['研发组'],
+    ...drillSummary,
+  }
+  const drillFilters = {
+    period: 'last7d',
+    providers: ['acme'],
+    sources: ['codex'],
+    model: 'qwen',
+    users: [],
+    groups: [],
+    customFrom: '',
+    customTo: '',
+  }
+  const setDrill = (overrides: Record<string, unknown> = {}): void => {
+    Object.assign(drill, {
+      open: true,
+      openTicket: 1,
+      selector: { dimension: 'provider-model', value: 'open/router/org/model/v1' },
+      valueLabel: 'open/router/org/model/v1',
+      windowSnapshot: { ...drillWindow },
+      filtersSnapshot: { ...drillFilters },
+      splitBy: 'user',
+      summary: { ...drillSummary },
+      rows: [drillUserRow],
+      records: null,
+      recordPage: 1,
+      loading: false,
+      refreshing: false,
+      error: null,
+      consistencyError: null,
+      notLatest: false,
+      rowMissing: false,
+      ...overrides,
+    })
+  }
+  const renderDrillPanel = async (): Promise<string> =>
+    stripHtmlComments(
+      await renderToString(createRenderApp({ render: () => h(DrilldownPanel) })),
+    )
+
+  setDrill()
+  const drillHtml = await renderDrillPanel()
+  check(
+    '★ 抽屉正文含只读条件区、服务端汇总与默认按人员子视图',
+    drillHtml.includes('时间窗：') &&
+      drillHtml.includes('最近 7 天（自然日）') &&
+      drillHtml.includes('厂商筛选') &&
+      drillHtml.includes('acme') &&
+      drillHtml.includes('模型筛选') &&
+      drillHtml.includes('qwen') &&
+      drillHtml.includes('来源') &&
+      drillHtml.includes('Codex') &&
+      drillHtml.includes('计费总量') &&
+      drillHtml.includes('1,500') &&
+      drillHtml.includes('未缓存输入') &&
+      drillHtml.includes('输出') &&
+      drillHtml.includes('缓存读') &&
+      drillHtml.includes('缓存写入') &&
+      drillHtml.includes('调用次数') &&
+      drillHtml.includes('缓存命中率') &&
+      drillHtml.includes('94.3%') &&
+      drillHtml.includes('按人员') &&
+      drillHtml.includes('调用明细'),
+  )
+  check(
+    '无 cost:read（cost 字段缺席）时抽屉不出现任何费用标签、币种或未计价',
+    !drillHtml.includes('费用（估算）') &&
+      !drillHtml.includes('未计价') &&
+      !drillHtml.includes('CNY') &&
+      !drillHtml.includes('¥'),
+  )
+  const allDrillSplitLabels = ['按人员', '按项目', '按模型', '按厂商', '按来源', '调用明细']
+  for (const dimension of ['provider-model', 'model', 'provider', 'source', 'project'] as const) {
+    setDrill({
+      selector: { dimension, value: '值-测试' },
+      valueLabel: '值-测试',
+    })
+    const matrixHtml = await renderDrillPanel()
+    const allowed = drillSplitOptions(dimension).map((option: { label: string }) => option.label)
+    check(
+      `抽屉子视图矩阵按 shared 矩阵去掉固定维度：${dimension}`,
+      allowed.every((label: string) => matrixHtml.includes(`>${label}<`)) &&
+        allDrillSplitLabels
+          .filter((label) => !allowed.includes(label))
+          .every((label) => !matrixHtml.includes(`>${label}<`)),
+    )
+  }
+  setDrill({ summary: null, rows: [], loading: true })
+  const drillLoadingHtml = await renderDrillPanel()
+  check(
+    '抽屉首次加载时显示骨架且不显示 0 合计',
+    drillLoadingHtml.includes('el-skeleton') &&
+      drillLoadingHtml.includes('aria-busy="true"') &&
+      !drillLoadingHtml.includes('调用次数'),
+  )
+  setDrill({ summary: null, rows: [], rowMissing: true })
+  const drillMissingHtml = await renderDrillPanel()
+  check(
+    '抽屉行已无数据空态保留标题/条件并给出重试，不显示旧合计',
+    drillMissingHtml.includes('当前条件下该行已无数据') &&
+      drillMissingHtml.includes('最近 7 天（自然日）') &&
+      drillMissingHtml.includes('<button') &&
+      drillMissingHtml.includes('重试') &&
+      !drillMissingHtml.includes('1,500'),
+  )
+  setDrill({ summary: null, rows: [], error: '读取失败，请重试' })
+  const drillErrorHtml = await renderDrillPanel()
+  check(
+    '抽屉错误显示服务端原因与重试按钮',
+    drillErrorHtml.includes('读取失败，请重试') &&
+      drillErrorHtml.includes('<button') &&
+      drillErrorHtml.includes('重试'),
+  )
+  setDrill({ error: '网络连接失败', notLatest: true })
+  const drillStaleHtml = await renderDrillPanel()
+  check(
+    '抽屉刷新失败保留上次成功数据并明确标注非最新',
+    drillStaleHtml.includes('当前展示的是上一次成功获取的数据（非最新）') &&
+      drillStaleHtml.includes('网络连接失败') &&
+      drillStaleHtml.includes('1,500') &&
+      drillStaleHtml.includes('<button') &&
+      drillStaleHtml.includes('重试'),
+  )
+  setDrill({ consistencyError: '拆分合计与汇总不一致' })
+  const drillInconsistentHtml = await renderDrillPanel()
+  check(
+    '抽屉把守恒异常暴露为错误，不当作正常空态',
+    drillInconsistentHtml.includes('服务端返回的数据不一致') &&
+      drillInconsistentHtml.includes('拆分合计与汇总不一致'),
+  )
+  const pricedDrillCost = {
+    costs: [{ currency: 'CNY', amountMicro: 1_234_567 }],
+    pricedTokens: 1500,
+    unpricedTokens: 0,
+    totalTokens: 1500,
+    pricedRate: 1,
+    unpricedRate: 0,
+    pricing: { pricingSource: 'db' as const, pricingSyncedAt: null },
+  }
+  setDrill({ summary: { ...drillSummary, cost: pricedDrillCost } })
+  const pricedDrillHtml = await renderDrillPanel()
+  check(
+    '抽屉有费用权限且已计价时显示费用估算与金额',
+    pricedDrillHtml.includes('费用（估算）') &&
+      pricedDrillHtml.includes('¥') &&
+      !pricedDrillHtml.includes('未计价'),
+  )
+  setDrill({
+    summary: {
+      ...drillSummary,
+      cost: {
+        ...pricedDrillCost,
+        costs: [],
+        pricedTokens: 0,
+        unpricedTokens: 1500,
+        pricedRate: 0,
+        unpricedRate: 1,
+      },
+    },
+  })
+  const unpricedDrillHtml = await renderDrillPanel()
+  check(
+    '抽屉有权限但未计价时显示未计价与比例，不显示 ¥0',
+    unpricedDrillHtml.includes('费用（估算）') &&
+      unpricedDrillHtml.includes('未计价') &&
+      unpricedDrillHtml.includes('未计价 100.0%') &&
+      !unpricedDrillHtml.includes('¥0'),
+  )
+  setDrill({
+    summary: {
+      ...drillSummary,
+      cost: {
+        ...pricedDrillCost,
+        costs: [
+          { currency: 'CNY', amountMicro: 1_200 },
+          { currency: 'USD', amountMicro: 500 },
+        ],
+      },
+    },
+  })
+  const multiDrillHtml = await renderDrillPanel()
+  check(
+    '抽屉多币种按 + 连接展示，绝不相加',
+    multiDrillHtml.includes('费用（估算）') &&
+      multiDrillHtml.includes('+') &&
+      multiDrillHtml.includes('¥') &&
+      multiDrillHtml.includes('$'),
+  )
+  setDrill()
+  const drawerHtml = stripHtmlComments(
+    await renderToString(createRenderApp({ render: () => h(DrilldownDrawer) })),
+  )
+  check(
+    '抽屉标题包含维度名与被点击行的完整显示值',
+    drawerHtml.includes('用量下钻 · 厂商 / 模型 · open/router/org/model/v1'),
+  )
+  drill.close()
+
+  // 3) 调用明细的归一化项目列：可选用（下钻抽屉开启），主明细页默认关闭。
+  const { default: RecordsTable } = await server.ssrLoadModule(
+    '/src/components/RecordsTable.vue',
+  )
+  const drillRecord = {
+    eventId: 'e-1',
+    sessionId: 's-1',
+    seq: 1,
+    ts: 1000,
+    userId: 'u-1',
+    provider: 'acme',
+    model: 'm-1',
+    source: 'dsh',
+    totalTokens: 10,
+    inputTokens: 10,
+    outputTokens: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    cwd: 'D:/raw/path/project',
+    project: '归一化项目',
+  }
+  const recordCols = await collectColumnSlots(RecordsTable, {
+    rows: [drillRecord],
+    total: 1,
+    page: 1,
+    pageSize: 20,
+    loading: false,
+    groups: [],
+    showProject: true,
+  })
+  const recordLabels = recordCols.map((column) => column.label)
+  const projectIndex = recordLabels.indexOf('项目')
+  check(
+    '★ 调用明细的归一化项目列位于模型与来源之间',
+    projectIndex > recordLabels.indexOf('模型') &&
+      projectIndex < recordLabels.indexOf('来源'),
+  )
+  const projectCellHtml = await renderColumnSlot(
+    recordCols[projectIndex]?.slot,
+    drillRecord,
+  )
+  check(
+    '★ 归一化项目列展示服务端 project 字段而不是原始 cwd',
+    projectCellHtml.includes('归一化项目') &&
+      !projectCellHtml.includes('D:/raw/path/project'),
+  )
+  const plainRecordCols = await collectColumnSlots(RecordsTable, {
+    rows: [drillRecord],
+    total: 1,
+    page: 1,
+    pageSize: 20,
+    loading: false,
+    groups: [],
+  })
+  check(
+    '主用量明细页默认不显示项目列（showProject 默认关闭）',
+    !plainRecordCols.some((column) => column.label === '项目'),
+  )
   // ⚠️ 这里**不再**断言「单价的单位」出现在返回的 HTML 里：那句话原本挂在卡片的
   //   长说明上，2026-10 按生产形态删掉后，单位只剩两处载体，而**两处 SSR 都取不到** ——
   //   ① 每格单价的格式化结果（`¥5 / 百万 token`，要有数据才渲染表格）；

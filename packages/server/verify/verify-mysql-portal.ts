@@ -39,6 +39,7 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { STATS_DRILL_SPLITS } from '@ai-token-report/shared'
 
 import {
   closeAllMysqlBackends,
@@ -470,6 +471,59 @@ try {
     check(`breakdown(by=${by}) 非空`, (b['rows'] as unknown[]).length > 0)
     const rows = b['rows'] as { cacheWriteTokens: number }[]
     check(`breakdown(by=${by}) 独立返回全部非零缓存写入`, rows.every((row) => typeof row.cacheWriteTokens === 'number') && rows.reduce((total, row) => total + row.cacheWriteTokens, 0) === EXPECTED.cacheWrite)
+  }
+
+  // ── 5.1 用量分布行下钻：五个维度 × 所有允许 split 的双后端逐位对照 ────────
+  console.log('\n【5.1】★ 用量分布行下钻（精确 selector / window / 守恒）')
+  for (const by of ['provider-model', 'model', 'provider', 'source', 'project'] as const) {
+    const ref = await stats(sqlite, 'breakdown', { period: 'today', by }) as {
+      window?: { from: number | null; to: number | null; label: string }
+      rows: { key: string; calls: number; inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number; totalTokens: number; selector?: { dimension: string; value: string } }[]
+    }
+    check(`breakdown(by=${by}) 新服务端总是带 window`, ref.window !== undefined && typeof ref.window.label === 'string')
+    check(`breakdown(by=${by}) 每行带本维 selector`, ref.rows.every((row) => row.selector?.dimension === by && row.selector?.value === row.key))
+    const row = ref.rows[0]
+    if (!row) { check(`breakdown(by=${by}) 非空`, false); continue }
+    for (const split of STATS_DRILL_SPLITS[by]) {
+      const params: Record<string, string> = {
+        drill_dimension: by, drill_value: row.selector!.value, split_by: split,
+        ...(ref.window?.from == null ? {} : { from: String(ref.window.from) }),
+        ...(ref.window?.to == null ? {} : { to: String(ref.window.to) }),
+        ...(split === 'records' ? { limit: '2', offset: '0' } : {}),
+      }
+      const liteBody = await stats(sqlite, 'drilldown', params)
+      const myBody = await stats(mysql, 'drilldown', params)
+      same(`drilldown ${by}/${split} 逐位一致`, liteBody, myBody)
+      check(`drilldown ${by}/${split} selector 原样回显`, JSON.stringify(myBody['selector']) === JSON.stringify(row.selector))
+      const summary = myBody['summary'] as Record<string, number>
+      check(
+        `drilldown ${by}/${split} summary == 被点击行`,
+        summary['inputTokens'] === row.inputTokens && summary['outputTokens'] === row.outputTokens &&
+          summary['cacheReadTokens'] === row.cacheReadTokens && summary['cacheWriteTokens'] === row.cacheWriteTokens &&
+          summary['totalTokens'] === row.totalTokens && summary['calls'] === row.calls,
+        JSON.stringify({ summary, row }),
+      )
+      if (split === 'records') {
+        const records = myBody['records'] as { total: number; limit: number; rows: Record<string, unknown>[] }
+        check(`drilldown ${by}/records total == calls`, records.total === row.calls, JSON.stringify(records.total))
+        check(`drilldown ${by}/records 带归一化 project（含原 cwd 字段）`,
+          records.rows.every((r) => typeof r['project'] === 'string' && 'cwd' in r))
+      } else {
+        const rows = myBody['rows'] as Record<string, number>[]
+        const sum = rows.reduce((acc, r) => {
+          acc.input += r['inputTokens']!; acc.output += r['outputTokens']!; acc.cacheRead += r['cacheReadTokens']!
+          acc.cacheWrite += r['cacheWriteTokens']!; acc.total += r['totalTokens']!; acc.calls += r['calls']!
+          return acc
+        }, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0, calls: 0 })
+        check(
+          `drilldown ${by}/${split} 拆分行合计 == summary`,
+          sum.input === summary['inputTokens'] && sum.output === summary['outputTokens'] &&
+            sum.cacheRead === summary['cacheReadTokens'] && sum.cacheWrite === summary['cacheWriteTokens'] &&
+            sum.total === summary['totalTokens'] && sum.calls === summary['calls'],
+          JSON.stringify({ sum, summary }),
+        )
+      }
+    }
   }
 
   const recordsLite = await stats(sqlite, 'records', { period: 'today', limit: '50' })
