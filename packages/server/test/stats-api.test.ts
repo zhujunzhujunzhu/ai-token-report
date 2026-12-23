@@ -34,6 +34,7 @@ import {
 import type {
   BreakdownResponse,
   DiagnosticsResponse,
+  OverviewResponse,
   SeriesResponse,
   StatsMembersResponse,
   StatsProvidersResponse,
@@ -298,6 +299,8 @@ describe('★ 数据范围（非内置管理员只看本人）', () => {
     const mine = await stats.handle('overview', new URLSearchParams(base), `Bearer ${zhangKey}`)
     expect(mine.status).toBe(200)
     expect((mine.body as Record<string, number>)['totalTokens']).toBe(1000)
+    // 服务端已经把范围收窄成「只看自己」→ 未署名占比不可解释（不是覆盖率 100%）
+    expect((mine.body as OverviewResponse).unattributedRateApplicable).toBe(false)
 
     // 手拼别人的 member_id：403，绝不静默换成「我」
     const other = await stats.handle(
@@ -316,6 +319,7 @@ describe('★ 数据范围（非内置管理员只看本人）', () => {
     )
     expect(self.status).toBe(200)
     expect((self.body as Record<string, number>)['totalTokens']).toBe(1000)
+    expect((self.body as OverviewResponse).unattributedRateApplicable).toBe(false)
 
     // 排行 / 趋势分层 / 明细同样只剩自己
     const ranking = await stats.handle('breakdown', new URLSearchParams({ ...base, by: 'user' }), `Bearer ${zhangKey}`)
@@ -349,6 +353,91 @@ describe('★ 数据范围（非内置管理员只看本人）', () => {
     )
     expect(legacyView.status).toBe(200)
     expect((legacyView.body as Record<string, number>)['totalTokens']).toBe(1000)
+    expect((legacyView.body as OverviewResponse).unattributedRateApplicable).toBe(false)
+  })
+
+  test('★ 只有未按已署名身份收窄时未署名占比才可解释（管理员全局 / 显式只看未归属）', async () => {
+    const { repository, admin, zhang, li, zhangKey, liKey, send } = await twoPeople()
+    const group = (await repository.createGroup(admin, { name: '研发一部' })).group!
+    await repository.updateMember(admin, {
+      member_id: zhang.member_id,
+      expected_version: zhang.version,
+      group_ids: [group.group_id],
+    })
+    await send(zhangKey, [rec('z1', { input_tokens: 1000, output_tokens: 0, cache_read_tokens: 0 })])
+    await send(liKey, [rec('l1', { input_tokens: 500, output_tokens: 0, cache_read_tokens: 0 })], 2)
+    seedUnattributed([
+      { eventId: 'u1', sessionId: 's-u', seq: 1, ts: todayAt(9), input: 700, output: 0, cacheRead: 0 },
+    ])
+    const stats = route(repository)
+    const query = (extra: Record<string, string>) =>
+      new URLSearchParams({ period: 'today', identity_view: 'member', ...extra })
+
+    // 管理员未按身份收窄：能看到未归属记录，分子分母同一组筛选 → 可解释
+    const all = await stats.handle('overview', query({}), 'Bearer tok-admin')
+    expect(all.status).toBe(200)
+    const allBody = all.body as OverviewResponse
+    expect(allBody.unattributedRate).toBe(unattributedRate(1, 3))
+    expect(allBody.unattributedRateApplicable).toBe(true)
+    const allDiagnostics = await stats.handle('diagnostics', query({}), 'Bearer tok-admin')
+    expect(allDiagnostics.status).toBe(200)
+    expect((allDiagnostics.body as DiagnosticsResponse).unattributedRateApplicable).toBe(true)
+
+    // 人员详情：数值仍按同一口径算出 0（公式不变），但服务端说明它不可解释
+    const one = await stats.handle('overview', query({ member_id: zhang.member_id }), 'Bearer tok-admin')
+    expect(one.status).toBe(200)
+    const oneBody = one.body as OverviewResponse
+    expect(oneBody.calls).toBe(1)
+    expect(oneBody.unattributedRate).toBe(0)
+    expect(oneBody.unattributedRateApplicable).toBe(false)
+    const oneDiagnostics = await stats.handle(
+      'diagnostics',
+      query({ member_id: zhang.member_id }),
+      'Bearer tok-admin',
+    )
+    const oneDiagnosticsBody = oneDiagnostics.body as DiagnosticsResponse
+    expect(oneDiagnosticsBody.unattributedEvents).toBe(0)
+    expect(oneDiagnosticsBody.unattributedRate).toBe(0)
+    expect(oneDiagnosticsBody.unattributedRateApplicable).toBe(false)
+
+    // 分组筛选同样只含成员 → 未署名占比不可解释
+    const grouped = await stats.handle('overview', query({ group_id: group.group_id }), 'Bearer tok-admin')
+    expect(grouped.status).toBe(200)
+    expect((grouped.body as OverviewResponse).unattributedRateApplicable).toBe(false)
+    const groupedDiagnostics = await stats.handle(
+      'diagnostics',
+      query({ group_id: group.group_id }),
+      'Bearer tok-admin',
+    )
+    expect((groupedDiagnostics.body as DiagnosticsResponse).unattributedRateApplicable).toBe(false)
+
+    // 「只看自己」的数据范围也把范围收窄到已署名身份（看 diagnostics 也戴同一顶帽子）
+    const selfDiagnostics = await stats.handle('diagnostics', query({}), `Bearer ${zhangKey}`)
+    expect(selfDiagnostics.status).toBe(200)
+    expect((selfDiagnostics.body as DiagnosticsResponse).unattributedRateApplicable).toBe(false)
+
+    // 显式只看未归属仍可解释（范围内全是未归属 → 100%）
+    const only = await stats.handle('overview', query({ unattributed: 'true' }), 'Bearer tok-admin')
+    expect(only.status).toBe(200)
+    const onlyBody = only.body as OverviewResponse
+    expect(onlyBody.unattributedRate).toBe(1)
+    expect(onlyBody.unattributedRateApplicable).toBe(true)
+    const onlyDiagnostics = await stats.handle(
+      'diagnostics',
+      query({ unattributed: 'true' }),
+      'Bearer tok-admin',
+    )
+    expect((onlyDiagnostics.body as DiagnosticsResponse).unattributedRateApplicable).toBe(true)
+
+    // 时间 / 厂商 / 模型 / 来源筛选不限定身份，仍可解释
+    const narrowed = await stats.handle(
+      'overview',
+      query({ provider: 'dash', model: 'deepseek', source: 'dsh' }),
+      'Bearer tok-admin',
+    )
+    expect(narrowed.status).toBe(200)
+    expect((narrowed.body as Record<string, number>)['calls']).toBe(3)
+    expect((narrowed.body as OverviewResponse).unattributedRateApplicable).toBe(true)
   })
 
   test('★ 判据是角色码不是权限码：自定义角色有 members:read 也只看自己', async () => {
@@ -430,6 +519,7 @@ describe('部门总览口径', () => {
     })
     expect(b['cacheHitRate']).toBe(expectedHit)
     expect(b['unattributedRate']).toBe(unattributedRate(1, 3))
+    expect((res.body as OverviewResponse).unattributedRateApplicable).toBe(true)
     // 分母是 cacheRead + input，不是 input
     expect(b['cacheHitRate']).toBeCloseTo(100_001 / 110_002, 6)
   })
@@ -452,6 +542,8 @@ describe('部门总览口径', () => {
     expect(b['totalTokens']).toBe(0)
     expect(b['cacheHitRate']).toBe(0)
     expect(b['unattributedRate']).toBe(0)
+    // 空库仍是未收窄的全局范围：0% 是真实的观察结果，不是「不适用」
+    expect((res.body as OverviewResponse).unattributedRateApplicable).toBe(true)
   })
 })
 
@@ -519,6 +611,7 @@ describe('★ 人员排行（部门看板的核心诉求）', () => {
     expect(b['calls']).toBe(2)
     // 未归属占比打的是同一组筛选（分子 700 / 分母 2 条…按 calls 算：1/2）
     expect(b['unattributedRate']).toBe(unattributedRate(1, 2))
+    expect((res.body as OverviewResponse).unattributedRateApplicable).toBe(true)
 
     // 排行里也只剩这两行（多人筛选同样作用于 breakdown）
     const rank = await get('breakdown', { period: 'today', by: 'user', user: `张三,${UNATTRIBUTED_USER}` })
@@ -538,6 +631,7 @@ describe('★ 人员排行（部门看板的核心诉求）', () => {
     expect((res.body as Record<string, number>)['totalTokens']).toBe(700)
     // 只看未归属时，未归属占比必然是 1
     expect((res.body as Record<string, number>)['unattributedRate']).toBe(1)
+    expect((res.body as OverviewResponse).unattributedRateApplicable).toBe(true)
   })
 
   test('未归属筛选与定位到具体的人时占比为 0（分子分母同筛选条件）', async () => {
@@ -551,6 +645,8 @@ describe('★ 人员排行（部门看板的核心诉求）', () => {
     expect(b['calls']).toBe(1)
     // 若分子分母取自不同数据集，这里会得到 1/2 甚至 >1 的荒谬值
     expect(b['unattributedRate']).toBe(0)
+    // 这个 0% 来自「范围里不可能出现未归属调用」，服务端必须同时说明它不可解释
+    expect((res.body as OverviewResponse).unattributedRateApplicable).toBe(false)
   })
 
   test('provider / model 子串过滤与 CLI 语义一致', async () => {
@@ -696,6 +792,7 @@ describe('采集诊断', () => {
     expect(b['totalEvents']).toBe(3)
     expect(b['unattributedEvents']).toBe(1)
     expect(b['unattributedRate']).toBe(unattributedRate(1, 3))
+    expect((res.body as DiagnosticsResponse).unattributedRateApplicable).toBe(true)
     // ★ 库里不存 total 列，恒等式在写入时即成立 —— 这个 0 是结构性的
     expect(b['identityViolations']).toBe(0)
     expect(b['distinctUsers']).toBe(2)

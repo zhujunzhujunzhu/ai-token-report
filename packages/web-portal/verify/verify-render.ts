@@ -621,6 +621,23 @@ try {
     healthyDiagnosticsHtml.includes('查看是哪些来源') === false &&
     healthyDiagnosticsHtml.includes('静默明细') === false)
   dashboard.diagnostics = unattributedDiagnostics
+  // ★ 同一 applicability：已限定到已署名身份时，诊断页不渲染两张未署名卡片，
+  //   常态结论也不能宣称「未发现未归属记录」—— 那只是筛选条件的结构性结果。
+  dashboard.diagnostics = {
+    ...unattributedDiagnostics,
+    unattributedEvents: 0,
+    unattributedRate: 0,
+    unattributedRateApplicable: false,
+    sources: unattributedDiagnostics!.sources.map((row) => ({ ...row, silentForMs: 60_000 })),
+    reporters: unattributedDiagnostics!.reporters.map((row) => ({ ...row, silentForMs: 60_000 })),
+  }
+  const scopedDiagnosticsHtml = await render('/src/views/DiagnosticsView.vue')
+  check('诊断：不适用时未署名两张卡消失，结论不宣称未发现未归属记录',
+    scopedDiagnosticsHtml.includes('>未署名占比<') === false &&
+    scopedDiagnosticsHtml.includes('>未署名事件<') === false &&
+    scopedDiagnosticsHtml.includes('未发现未归属记录') === false &&
+    scopedDiagnosticsHtml.includes('未署名占比不适用'))
+  dashboard.diagnostics = unattributedDiagnostics
   // ── v14：来源覆盖与署名覆盖 ──────────────────────────────────────
   // ⚠️ 分区标题用**分隔符精确匹配**，不能用 `includes('采集来源覆盖')`：
   //   模板里那段解释性注释本身含有这几个字，而 SSR（开发态）会把注释原样输出。

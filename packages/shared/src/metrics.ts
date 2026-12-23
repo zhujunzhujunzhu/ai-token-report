@@ -8,6 +8,8 @@
  * 一旦两端口径不一致，看板和 CLI 就会给出不同的数，且极难排查。
  */
 
+import { UNATTRIBUTED_USER } from './protocol.js'
+
 /** provider 真实上报的 token 用量。字段名与 `@deepseek-ai/dsh-llm` 的 TokenUsage 一致。 */
 export interface TokenUsage {
   /**
@@ -106,6 +108,50 @@ export function cacheLeverage(u: Pick<TokenUsage, 'input' | 'cacheRead'>): numbe
  */
 export function unattributedRate(unattributedCalls: number, totalCalls: number): number {
   return totalCalls === 0 ? 0 : unattributedCalls / totalCalls
+}
+
+/**
+ * 会决定「未归属调用能不能进入当前范围」的筛选条件子集。
+ *
+ * 只列字段、不 import core 的 `QueryFilter`：shared 不能反向依赖 core。
+ * 字段名与 `QueryFilter` 一致，core 的筛选对象可以直接传入（结构类型检查兜底）。
+ */
+export interface UnattributedScopeFilter {
+  memberIds?: readonly string[]
+  legacyUserIds?: readonly string[]
+  groupIds?: readonly string[]
+  userIds?: readonly string[]
+  unattributedOnly?: boolean
+}
+
+/**
+ * 「未署名占比」在当前筛选范围内是否仍然可解释 —— 也就是范围里是否**可能**
+ * 出现未归属调用。
+ *
+ * 公式不变：`unattributedRate()` 照常给出数值。但范围一旦被限定到**已署名身份**
+ * （指定人员 / 待确认历史身份 / 分组，或「只看自己」的数据范围），未归属记录
+ * 就被同一组筛选条件排除在分母之外，分子结构性恒为 0。那个 0% 不是覆盖率
+ * 100%，而是这个指标在该范围里没有可观察的对象 —— 页面不能把它当成
+ * 「没有未署名记录」展示。
+ *
+ * 反过来，显式只看未归属（`unattributedOnly` 或旧视图 `user=unknown`）时，
+ * 范围可以全是未归属记录，占比 100% 是有意义的。分组条件按 AND 叠加、仍会把
+ * 未归属排除在外，所以要先判它。时间、厂商、模型、来源筛选不限定身份，不影响
+ * 该指标的可解释性。
+ */
+export function unattributedRateApplicable(filter: UnattributedScopeFilter = {}): boolean {
+  // 分组筛选生成 `member_id IN (SELECT …)`，未归属行没有 member_id，永远进不来。
+  if (filter.groupIds && filter.groupIds.length > 0) return false
+  // 显式纳入未归属：即使同时选了具体人员，身份条件之间是 OR，未归属仍在范围里。
+  if (filter.unattributedOnly) return true
+  const userIds = filter.userIds ?? []
+  if (userIds.includes(UNATTRIBUTED_USER)) return true
+  // 其余任何身份限定都与未归属条件（user_id IS NULL）互斥（AND 组合）。
+  if ((filter.memberIds?.length ?? 0) > 0) return false
+  if ((filter.legacyUserIds?.length ?? 0) > 0) return false
+  if (userIds.length > 0) return false
+  // 没有任何身份限定：范围仍包含全体人员与未归属，0% 才是真实的观察结果。
+  return true
 }
 
 /** 合并多条用量（累加）。禁止在采集端做任何「合并口径」的加工。 */

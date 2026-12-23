@@ -78,6 +78,7 @@ import {
   deriveMetrics,
   summarizeCosts,
   unattributedRate,
+  unattributedRateApplicable,
   SERIES_STACK_MERGED_KEY,
   UNATTRIBUTED_USER,
   type BreakdownResponse,
@@ -477,7 +478,7 @@ export class StatsRoute {
     try {
       switch (sub) {
         case 'overview':
-          return { status: 200, body: await buildOverview(session, window) }
+          return { status: 200, body: await buildOverview(session, window, filter) }
         case 'series':
           return await this.#series(session, params)
         case 'breakdown':
@@ -485,7 +486,7 @@ export class StatsRoute {
         case 'records':
           return await this.#records(session, params)
         case 'diagnostics':
-          return { status: 200, body: await buildDiagnostics(session) }
+          return { status: 200, body: await buildDiagnostics(session, filter) }
         case 'hour-of-day':
           return await this.#hourOfDay(session, params, window)
         default:
@@ -1213,6 +1214,7 @@ const KNOWN_SUBS: readonly string[] = [
 async function buildOverview(
   session: PortalStatsSession,
   window: ParsedWindow,
+  filter: QueryFilter,
 ): Promise<OverviewResponse> {
   // ★ 用量、去重会话、未归属计数一次扫描；金额仍按独立价格桶计算。
   // 两次取数并行，派生指标继续交给 shared，接口字段与筛选口径保持一致。
@@ -1242,6 +1244,10 @@ async function buildOverview(
     cacheHitRate: cacheHitRate({ input: total.input, cacheRead: total.cacheRead }),
     avgTokensPerCall: metrics.avgTokensPerCall,
     unattributedRate: unattributedRate(unattributed, total.calls),
+    // 公式照旧给出数值；这里补的是「这个数值在当前范围内能不能读」。
+    // 必须用**生效后的 filter**（含 applyDataScope 注入的本人限定），不能看原始参数 ——
+    // 否则「只看自己」的全局总览仍会把结构性的 0% 当成覆盖率展示。
+    unattributedRateApplicable: unattributedRateApplicable(filter),
     ...(cost === null ? {} : { cost }),
   }
 }
@@ -1264,7 +1270,10 @@ async function buildOverview(
  *   `deriveMetrics()` 算好后透传 —— 在这里再除一遍就是第二个口径实现，
  *   而它不会报错，只会让「诊断页说 94% 命中、看板说 88% 命中」长期共存。
  */
-async function buildDiagnostics(session: PortalStatsSession): Promise<DiagnosticsResponse> {
+async function buildDiagnostics(
+  session: PortalStatsSession,
+  filter: QueryFilter,
+): Promise<DiagnosticsResponse> {
   // ★ 这些聚合**互不依赖**，并发发出去（同 `buildOverview`）：诊断页等的是全部到齐，
   //   串行只是把它们各自的耗时相加。SQLite 后端仍由 `queued()` 串行化，语义不变。
   const [bounds, total, unattributed, sessions, distinctUsers, lastIngestAt, sources, reporters] = await Promise.all([
@@ -1288,6 +1297,9 @@ async function buildDiagnostics(session: PortalStatsSession): Promise<Diagnostic
     totalEvents: total.calls,
     unattributedEvents: unattributed,
     unattributedRate: unattributedRate(unattributed, total.calls),
+    // 与总览同一个 applicability 判断：诊断页也带筛选栏，按人 / 分组 / 只看自己
+    // 收窄后未归属同样结构性为 0，不能把那个 0% 当成覆盖良好。
+    unattributedRateApplicable: unattributedRateApplicable(filter),
     identityViolations: 0,
     distinctUsers,
     earliestTs: bounds.earliest,

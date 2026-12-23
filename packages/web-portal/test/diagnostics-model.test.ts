@@ -137,6 +137,20 @@ describe('结论收敛', () => {
   test('没有任何一行（旧服务端没有来源表）也不会误判成有静默', () => {
     expect(conclusionOf(0, [], []).kind).toBe('healthy')
   })
+  // 按人 / 分组 / 只看自己时，未归属在结构上不可能出现 —— 不能把结构性的 0
+  // 读成「当前范围内未发现未归属记录」。
+  test('★ 范围限定到已署名身份时不宣称未发现未归属记录', () => {
+    const c = conclusionOf(0, rows([{ silentForMs: 1_000 }]), rows([{ silentForMs: 1_000 }]), false)
+    expect(c.kind).toBe('healthy')
+    expect(c.tone).toBe('green')
+    expect(c.text).toContain('不适用')
+    expect(c.text).not.toContain('未发现未归属记录')
+  })
+  test('不适用时仍按来源 / 署名者静默告警，不能因此一路绿灯', () => {
+    const c = conclusionOf(0, rows([{ silentForMs: 2 * 86_400_000 }]), [], false)
+    expect(c.kind).toBe('silent-sources')
+    expect(c.tone).toBe('amber')
+  })
 })
 
 describe('结论点名到具体行（「查看是哪个来源」）', () => {
@@ -280,6 +294,19 @@ describe('指标卡的新旧服务端兼容', () => {
   test('有未署名事件时那两张卡转警告色，否则常态绿', () => {
     expect(diagnosticCards(full).find((c) => c.key === 'rate')?.tone).toBe('amber')
     expect(diagnosticCards({ ...full, unattributedEvents: 0 }).find((c) => c.key === 'rate')?.tone).toBe('green')
+  })
+  // 服务端明确标记不适用时，0 条 / 0.0% 是结构性的 —— 两张卡整张消失，旧服务端
+  // （缺字段）仍按原行为展示，不能拿「值是 0」去猜不适用。
+  test('★ 已限定到已署名身份：未署名事件与占比两张卡消失', () => {
+    const cards = diagnosticCards({
+      ...full,
+      unattributedEvents: 0,
+      unattributedRate: 0,
+      unattributedRateApplicable: false,
+    })
+    expect(cards.map((c) => c.key)).not.toContain('rate')
+    expect(cards.map((c) => c.key)).not.toContain('unattributed')
+    expect(cards.length).toBe(6)
   })
 })
 

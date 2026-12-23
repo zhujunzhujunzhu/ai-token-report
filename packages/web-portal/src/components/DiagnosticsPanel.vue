@@ -102,7 +102,12 @@ const reporterRows = computed(() =>
 )
 /** 三种异常收成一句结论；判据在 model 里，模板只按 kind 选文案与颜色。 */
 const conclusion = computed(() =>
-  conclusionOf(props.diagnostics?.unattributedEvents ?? 0, sourceRows.value, reporterRows.value),
+  conclusionOf(
+    props.diagnostics?.unattributedEvents ?? 0,
+    sourceRows.value,
+    reporterRows.value,
+    props.diagnostics?.unattributedRateApplicable !== false,
+  ),
 )
 /**
  * 「查看是哪个来源」的展开状态。

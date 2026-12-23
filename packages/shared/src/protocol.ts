@@ -291,6 +291,17 @@ export interface OverviewResponse {
    */
   unattributedRate: number
   /**
+   * `unattributedRate` 在当前查询范围内是否可解释为「未署名占比」。
+   *
+   * 范围已被限定到**已署名身份**（指定人员 / 待确认历史身份 / 分组 / 「只看自己」的
+   * 数据范围）时，未归属调用会被同一组筛选条件排除在分母之外，分子结构性恒为 0。
+   * 这个 0% 不是「覆盖率 100%」，页面必须隐藏该卡片或标明不适用，不能把它显示成 0%。
+   *
+   * ★ 数值字段仍按 `unattributedRate()` 给出（公式不变）；这里只回答「能不能读」。
+   * 新服务端总是下发；字段缺席 = 旧服务端，调用方按原行为展示。
+   */
+  unattributedRateApplicable?: boolean
+  /**
    * 费用汇总。**只有具备 `cost:read` 的调用方才会拿到这个字段** ——
    * 没权限时它整个缺席（而不是 0），见 {@link StatsCostTotals} 的说明。
    */
@@ -735,6 +746,14 @@ export interface DiagnosticsResponse {
   /** 未归属事件数与占比 */
   unattributedEvents: number
   unattributedRate: number
+  /**
+   * 未署名占比在当前生效筛选范围内是否可解释 —— 与
+   * `OverviewResponse.unattributedRateApplicable` 同一套语义与同一份判断。
+   *
+   * 范围限定到已署名身份时为 false：未归属事件结构性为 0、占比 0%，
+   * 不能读作覆盖率。旧服务端缺字段时保持原行为。
+   */
+  unattributedRateApplicable?: boolean
   /** 恒等式校验失败的行数（应恒为 0） */
   identityViolations: number
   /** 非空归属分组数；成员视图分别统计稳定人员与待关联历史身份，不等于机器数或实际人数。 */

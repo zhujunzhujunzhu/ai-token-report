@@ -17,9 +17,11 @@ import {
   deriveMetrics,
   emptyUsage,
   unattributedRate,
+  unattributedRateApplicable,
   verifyIdentity,
   type TokenUsage,
 } from '../src/metrics.js'
+import { UNATTRIBUTED_USER } from '../src/protocol.js'
 
 /** 实测样本：单条 assistant/message（docs/口径实测结论.md §1.3） */
 const SAMPLE: TokenUsage = {
@@ -163,5 +165,32 @@ describe('未归属占比（部门看板的覆盖率监控）', () => {
 
   test('全部未署名时为 1', () => {
     expect(unattributedRate(7, 7)).toBe(1)
+  })
+
+  test('全局 / 仅时间、厂商、模型、来源筛选 → 可解释', () => {
+    expect(unattributedRateApplicable()).toBe(true)
+    // 这些筛选不限定身份，未归属调用仍可能出现在范围内
+    expect(unattributedRateApplicable({ memberIds: [], legacyUserIds: [], groupIds: [], userIds: [] })).toBe(true)
+  })
+
+  test('限定到已署名身份时 0% 不是覆盖率：不可解释', () => {
+    // 人员详情 / 按人筛选
+    expect(unattributedRateApplicable({ memberIds: ['member-1'] })).toBe(false)
+    expect(unattributedRateApplicable({ legacyUserIds: ['张三'] })).toBe(false)
+    expect(unattributedRateApplicable({ userIds: ['张三'] })).toBe(false)
+    // 分组筛选按成员关联表收窄，未归属行没有 member_id，同样进不来
+    expect(unattributedRateApplicable({ groupIds: ['group-1'] })).toBe(false)
+  })
+
+  test('显式纳入未归属时仍可解释（只看未归属会是 100%）', () => {
+    expect(unattributedRateApplicable({ unattributedOnly: true })).toBe(true)
+    expect(unattributedRateApplicable({ userIds: [UNATTRIBUTED_USER] })).toBe(true)
+    expect(unattributedRateApplicable({ userIds: ['张三', UNATTRIBUTED_USER] })).toBe(true)
+    // 身份条件之间是 OR：人员和未归属同时选时，未归属仍在范围内
+    expect(unattributedRateApplicable({ memberIds: ['member-1'], unattributedOnly: true })).toBe(true)
+  })
+
+  test('分组是 AND 叠加，即使同时要未归属也进不来 → 不可解释', () => {
+    expect(unattributedRateApplicable({ groupIds: ['group-1'], unattributedOnly: true })).toBe(false)
   })
 })

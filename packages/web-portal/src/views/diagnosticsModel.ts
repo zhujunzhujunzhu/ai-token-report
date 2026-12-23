@@ -97,6 +97,10 @@ function suspectOf(
  *   ★ 由此得到的推论：有未归属时那一条静默**不会**出现在状态行上，
  *     它的名单入口也就不出现（一次只说一件事，入口跟着那句话走）。
  *
+ * ⚠️ `unattributedApplicable` 为 false 时（范围已限定到已署名身份），未归属
+ *   在结构上不可能出现，先跳过这一支 —— 否则会把结构性的 0 说成「未发现未归属记录」。
+ *   来源 / 署名者的静默判定照旧（它们在这个范围内仍是有意义的观察）。
+ *
  * 🚨 「全部正常」必须要求**三种异常都不存在**。只判未归属就发绿，
  *   会让「某人三天没上报」在页面上显示成一路绿灯 —— 而那正是这一页
  *   要抓的东西（它与「数据漏了」在肉眼上毫无区别）。
@@ -105,8 +109,9 @@ export function conclusionOf(
   unattributedEvents: number,
   sourceRows: readonly SourceRowView[],
   reporterRows: readonly ReporterRowView[],
+  unattributedApplicable = true,
 ): DiagnosticConclusion {
-  if (unattributedEvents > 0)
+  if (unattributedApplicable && unattributedEvents > 0)
     return {
       kind: 'unattributed',
       count: unattributedEvents,
@@ -141,7 +146,9 @@ export function conclusionOf(
     kind: 'healthy',
     count: 0,
     tone: 'green',
-    text: '当前范围内未发现未归属记录，采集链路新鲜',
+    text: unattributedApplicable
+      ? '当前范围内未发现未归属记录，采集链路新鲜'
+      : '当前范围已限定到已署名身份，未署名占比不适用；采集链路新鲜',
     suspects: [],
     actionLabel: '',
   }
@@ -186,7 +193,13 @@ export function isEnriched(
  */
 export function diagnosticCards(d: DiagnosticsResponse | null): DiagnosticCard[] {
   const enriched = isEnriched(d)
-  const warn = Boolean(d?.unattributedEvents)
+  /**
+   * 与总览指标卡同一语义：服务端明确标记不适用时，**未署名事件与未署名占比
+   * 两张卡整张消失** —— 范围已限定到已署名身份时它们结构性为 0，画出来只会
+   * 被读成「覆盖很好」。旧服务端缺字段保持原行为，不能拿 0 去猜不适用。
+   */
+  const unattributedApplicable = d?.unattributedRateApplicable !== false
+  const warn = unattributedApplicable && Boolean(d?.unattributedEvents)
   const cards: DiagnosticCard[] = [
     {
       key: 'events',
@@ -265,7 +278,10 @@ export function diagnosticCards(d: DiagnosticsResponse | null): DiagnosticCard[]
       tone: 'cyan',
     },
   ]
-  return enriched ? cards : cards.filter((card) => !ENRICHED_CARD_KEYS.has(card.key))
+  const visible = unattributedApplicable
+    ? cards
+    : cards.filter((card) => card.key !== 'unattributed' && card.key !== 'rate')
+  return enriched ? visible : visible.filter((card) => !ENRICHED_CARD_KEYS.has(card.key))
 }
 
 /** 节奏卡片（数据跨度 / 平均每会话事件）。旧服务端整块不出现。 */
