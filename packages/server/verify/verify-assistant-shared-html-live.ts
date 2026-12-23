@@ -11,7 +11,7 @@ import { preparePortalDatabase } from '@ai-token-report/core/db'
 import type { AssistantArtifact, AssistantArtifactShare, AssistantEvent } from '@ai-token-report/shared'
 import { IdentityRepository } from '../src/identity/index.js'
 import { AssistantArtifacts } from '../src/assistant/artifacts.js'
-import { assistantConfigFromEnv, type DshAssistantConfig } from '../src/assistant/config.js'
+import { assistantConfigFromEnv, DEFAULT_ASSISTANT_RUN_TIMEOUT_MS, type DshAssistantConfig } from '../src/assistant/config.js'
 import { AssistantDatasets } from '../src/assistant/datasets.js'
 import { AssistantStore } from '../src/assistant/store.js'
 import { createServer } from '../src/index.js'
@@ -28,6 +28,8 @@ if (process.argv.includes('--check')) {
   console.log('SHARED_HTML_LIVE_CONFIG_READY: 配置齐全；只读检查完成，没有发送模型请求。')
   process.exit(0)
 }
+// ★ 对话请求的客户端等待跟着服务端每轮上限走；其它只读请求仍是 35 秒。
+const chatTimeoutMs = (config.runTimeoutMs ?? DEFAULT_ASSISTANT_RUN_TIMEOUT_MS) + 20_000
 
 interface Check { id: string; name: string; status: 'passed' | 'failed'; duration_ms: number }
 interface SharedFixture { artifact: AssistantArtifact; share: AssistantArtifactShare }
@@ -87,7 +89,7 @@ try {
   const request = (method: string, path: string, body?: unknown, anonymous = false) => {
     const destination = new URL(path, url)
     assert.equal(destination.origin, origin, '验收请求不允许离开隔离本地服务')
-    return fetch(destination, { method, headers: { ...(!anonymous ? { Authorization: 'Bearer ' + token } : {}), 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(method === 'POST' && destination.pathname.endsWith('/chat') ? 130_000 : 35_000) })
+    return fetch(destination, { method, headers: { ...(!anonymous ? { Authorization: 'Bearer ' + token } : {}), 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(method === 'POST' && destination.pathname.endsWith('/chat') ? chatTimeoutMs : 35_000) })
   }
   const chat = async (): Promise<{ text: string; sessionId: string }> => {
     assert(++turnCount <= 2, '真实模型验收超过两轮上限')

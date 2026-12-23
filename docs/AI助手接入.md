@@ -45,12 +45,14 @@ ATR_ASSISTANT_MODEL=<服务端真实模型 ID>
 
 `ATR_ASSISTANT_MAX_TOKENS` 控制每次模型请求的输出额度（正整数，最多 131072；未配置时仍为 4096）。思考模型可能把思考内容也计入此额度，额度过低会在正文出现前截断。Qwen3.8 的 `openai-completions` 接入可显式设置 `ATR_ASSISTANT_REASONING_EFFORT=off|low|medium|high|xhigh`；其他模型或协议暂不接受此项。线上 Qwen3.8 使用 `MAX_TOKENS=16384` 与 `REASONING_EFFORT=low`，通过公开 DSH 适配器发送思考力度并保留历史 `reasoning_content`，不同时发送 `thinking_budget`。参数含义见[百炼官方接口文档](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-chat-completions/)。
 
+`ATR_ASSISTANT_RUN_TIMEOUT_MS` 控制**单轮对话**的墙上时间上限：默认 `600000`（10 分钟），可设 `10000`～`1800000`（10 秒～30 分钟）。生成周报/月报、多步查询与文件导出常常超过两分钟，所以默认值不再是 120 秒；需要更紧的部署可以显式调低。超时后保留已输出的正文、已返回的查询结果与已生成文件，并在页面说明**本轮实际生效的上限**后停止；继续追问即可接着做（同会话不丢历史）。上限**不能关闭**：卡住的模型连接不能无限占住全局四个运行位。它不改变每会话 50 轮、每用户 100 个会话、全局并发四轮与每轮 12 步这些其它配额。
+
 模型以 `max-tokens` 结束时，页面明确提示输出达到上限并保留本轮问题、附件与已有正文，等待用户继续；不自动重跑已可能执行管理操作的轮次。服务端日志只记录终止分类，不记录模型思考、正文或原始上游错误中的凭证。
 
 
 本机通过 `bun run server` 启动时，把变量提供给启动进程；线上由既有 `portal.env` 提供。不自动改写线上配置，也不自动部署。构建仍使用 `bun run build` 和 `bun run --filter '@ai-token-report/server' build:node`。
 
-程序嵌入宿主可以通过 `ServerOptions.assistant` 提供 `model`、`baseUrl`、`protocol`、`apiKeyEnv`、`retentionDays`，或提供可信的 `assistantEngine` 驱动。HTTP 请求不能指定驱动、模型地址、空间归属或持久化根目录。
+程序嵌入宿主可以通过 `ServerOptions.assistant` 提供 `model`、`baseUrl`、`protocol`、`apiKeyEnv`、`retentionDays`、`runTimeoutMs`（毫秒，范围同上），或提供可信的 `assistantEngine` 驱动。HTTP 请求不能指定驱动、模型地址、空间归属或持久化根目录。
 
 ## 权限与独立空间
 
@@ -95,7 +97,7 @@ ATR_ASSISTANT_MODEL=<服务端真实模型 ID>
 
 输入框默认显示四行，随内容最多自动扩展到八行，也可拖动输入框右下角调整高度。Enter 直接发送，Alt+Enter 在光标处换行；中文输入法选字回车不会发送，按住回车不会重复提交。
 
-每会话同时一轮，同一用户可并行运行不同会话，全局最多四轮；每轮最多两分钟、12 步，每会话最多 50 轮，每用户最多 100 个会话。断开 SSE、停止按钮、服务关闭都会取消运行并释放锁。收起悬浮窗、切换对话仅改变 UI，继续运行。任一会话正在运行期间，确认管理动作、修改文件分享与删除历史仍暂时禁用，避免和用户私有文件的写入冲突。
+每会话同时一轮，同一用户可并行运行不同会话，全局最多四轮；每轮默认最多 10 分钟（`ATR_ASSISTANT_RUN_TIMEOUT_MS`，可设 10 秒～30 分钟）、12 步，每会话最多 50 轮，每用户最多 100 个会话。断开 SSE、停止按钮、服务关闭都会取消运行并释放锁。收起悬浮窗、切换对话仅改变 UI，继续运行。任一会话正在运行期间，确认管理动作、修改文件分享与删除历史仍暂时禁用，避免和用户私有文件的写入冲突。
 
 当前面向单个服务端进程与本机持久目录；多实例需要后续增加共享会话存储和分布式单写者锁。助手自身的模型用量暂未接入平台上报链路。
 
@@ -111,7 +113,7 @@ ATR_ASSISTANT_MODEL=<服务端真实模型 ID>
 
 ## 线上配置与部署验收
 
-经部署授权后，使用 `bun --env-file=.env scripts/deploy-assistant-config.mjs --apply` 同步本地已验证的协议、baseUrl、model 和对应密钥。仅更新 `/root/.atr/portal.env` 中的助手配置，原文件先备份为 `portal.env.assistant-backup-<时间戳>`；候选文件通过 Bash 语法检查后原子替换，权限为0600。凭证通过 SSH stdin 传输，不进入命令行、代码或报告。`--check` 核对远端配置是否与本地一致，仅输出布尔结果。
+经部署授权后，使用 `bun --env-file=.env scripts/deploy-assistant-config.mjs --apply` 同步本地已验证的协议、baseUrl、model、时长上限与对应密钥。仅更新 `/root/.atr/portal.env` 中的助手配置，原文件先备份为 `portal.env.assistant-backup-<时间戳>`；候选文件通过 Bash 语法检查后原子替换，权限为0600。凭证通过 SSH stdin 传输，不进入命令行、代码或报告。`--check` 核对远端配置是否与本地一致，仅输出布尔结果。未在本地配置 `ATR_ASSISTANT_RUN_TIMEOUT_MS` 时不写这一项，线上沿用代码默认值（10 分钟）。
 
 随后使用仓库的 `deploy:server:preflight`、`deploy:server:apply` 构建、上传、备份切换和重启。助手配置备份独立于产物备份，回滚时需要同时考虑两份；助手历史应备份服务端实际 `dataDir/assistant`。不要将本机历史 SQLite 的临时兼容产物当正式部署产物。
 

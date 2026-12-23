@@ -19,6 +19,7 @@ const values = {
   ATR_ASSISTANT_SUPPORTS_IMAGES: config.supportsImages === true ? '1' : '0',
   ...(config.maxTokens === undefined ? {} : { ATR_ASSISTANT_MAX_TOKENS: String(config.maxTokens) }),
   ...(config.reasoningEffort === undefined ? {} : { ATR_ASSISTANT_REASONING_EFFORT: config.reasoningEffort }),
+  ...(config.runTimeoutMs === undefined ? {} : { ATR_ASSISTANT_RUN_TIMEOUT_MS: String(config.runTimeoutMs) }),
   ATR_ASSISTANT_API_KEY_ENV: 'ATR_ASSISTANT_API_KEY', ATR_ASSISTANT_API_KEY: key,
 }
 const payload = Buffer.from(JSON.stringify(values)).toString('base64')

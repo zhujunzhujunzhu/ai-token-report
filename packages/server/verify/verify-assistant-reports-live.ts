@@ -9,7 +9,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { preparePortalDatabase } from '@ai-token-report/core/db'
 import type { AssistantArtifact, AssistantDetail, AssistantEvent, AssistantResult } from '@ai-token-report/shared'
 import { IdentityRepository } from '../src/identity/index.js'
-import { assistantConfigFromEnv, type DshAssistantConfig } from '../src/assistant/config.js'
+import { assistantConfigFromEnv, DEFAULT_ASSISTANT_RUN_TIMEOUT_MS, type DshAssistantConfig } from '../src/assistant/config.js'
 import { AssistantStore } from '../src/assistant/store.js'
 import { AssistantDatasets } from '../src/assistant/datasets.js'
 import { tableCellText } from '../src/assistant/artifacts.js'
@@ -36,6 +36,8 @@ if (missing.length) {
 let config: DshAssistantConfig
 try { config = assistantConfigFromEnv(process.env, false)! }
 catch { log('REPORTS_LIVE_CONFIG_INVALID: 请检查协议、模型、端点和凭证变量名；未调用模型。'); process.exit(2) }
+// ★ 报表场景最容易跑过两分钟：客户端等待跟着服务端每轮上限走，不能先于服务端断。
+const chatTimeoutMs = (config.runTimeoutMs ?? DEFAULT_ASSISTANT_RUN_TIMEOUT_MS) + 20_000
 if (process.env.ATR_ASSISTANT_VERIFICATION_SOURCE === 'loopback') {
   log('REPORTS_LIVE_PENDING: 当前配置标记为回环模型夹具，不能作为真实模型验收；未调用模型。')
   process.exit(checking ? 0 : 2)
@@ -46,7 +48,7 @@ const scenarios = [
   { id: 'cost-model-provider', prompt: '生成2026年9月的费用分析报表，按模型和供应商，导出 HTML，不要公开。', dimensions: ['model', 'provider'], format: 'html', title: '费用分析' },
 ] as const
 if (checking) {
-  log('REPORTS_LIVE_CONFIG_READY: 配置齐全，协议=' + config.protocol + '；2 个中文场景，每个 120 秒，仅单次执行，不自动重跑；未调用模型。')
+  log('REPORTS_LIVE_CONFIG_READY: 配置齐全，协议=' + config.protocol + '；2 个中文场景，每个最多 ' + Math.round(chatTimeoutMs / 1000) + ' 秒（跟着每轮上限走），仅单次执行，不自动重跑；未调用模型。')
   process.exit(0)
 }
 
@@ -127,7 +129,7 @@ try {
     const summary: Record<string, unknown> = { scenario: scenario.id, prompt: scenario.prompt, status: 'FAIL', timeout_ms: 120_000 }
     try {
       requestCount++
-      const response = await fetch(server.url + '/api/v1/assistant/chat', { method: 'POST', headers, body: JSON.stringify({ prompt: scenario.prompt, page: '/overview' }), signal: AbortSignal.timeout(120_000) })
+      const response = await fetch(server.url + '/api/v1/assistant/chat', { method: 'POST', headers, body: JSON.stringify({ prompt: scenario.prompt, page: '/overview' }), signal: AbortSignal.timeout(chatTimeoutMs) })
       check(response.status === 200, 'chat-http')
       const events = (await response.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)) as AssistantEvent)
       const tools = events.filter(event => event.type === 'tool')

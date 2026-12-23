@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { preparePortalDatabase } from '@ai-token-report/core/db'
 import type { AssistantEvent, AssistantResult } from '@ai-token-report/shared'
 import { IdentityRepository } from '../src/identity/index.js'
-import { assistantConfigFromEnv, type DshAssistantConfig } from '../src/assistant/config.js'
+import { assistantConfigFromEnv, DEFAULT_ASSISTANT_RUN_TIMEOUT_MS, type DshAssistantConfig } from '../src/assistant/config.js'
 import { createServer } from '../src/index.js'
 
 const missing = ['ATR_ASSISTANT_MODEL', 'ATR_ASSISTANT_BASE_URL'].filter(name => !process.env[name]?.trim())
@@ -22,6 +22,8 @@ let config: DshAssistantConfig
 try { config = assistantConfigFromEnv(process.env, false)! }
 catch { console.error('LIVE_CONFIG_INVALID: 请检查协议、baseUrl、model 和凭证变量名；未发送请求。'); process.exit(2) }
 if (process.argv.includes('--check')) { console.log('LIVE_CONFIG_READY: 配置齐全，协议=' + config.protocol + '；未发送请求，未展示凭证。'); process.exit(0) }
+// ★ 客户端等待必须长于服务端自己的每轮上限：否则慢一轮会先在验收脚本里断掉，看不到服务端的终止说明。
+const chatTimeoutMs = (config.runTimeoutMs ?? DEFAULT_ASSISTANT_RUN_TIMEOUT_MS) + 20_000
 const root = mkdtempSync(join(tmpdir(), 'atr-assistant-live-'))
 const dbPath = join(root, 'portal.sqlite'), token = randomUUID()
 await preparePortalDatabase({ sqlitePath: dbPath })
@@ -52,7 +54,7 @@ try {
     '请复用同一数据集，调用 render_echarts 改成饼图，名称 dimension、值 total_tokens。不要重新查询。然后用 portal_navigate 打开 /analysis。',
   ]
   for (let turn = 0; turn < prompts.length; turn++) {
-    const response = await fetch(url + '/api/v1/assistant/chat', { method: 'POST', headers, body: JSON.stringify({ prompt: prompts[turn], ...(session_id ? { session_id } : {}), page: '/records' }), signal: AbortSignal.timeout(130_000) })
+    const response = await fetch(url + '/api/v1/assistant/chat', { method: 'POST', headers, body: JSON.stringify({ prompt: prompts[turn], ...(session_id ? { session_id } : {}), page: '/records' }), signal: AbortSignal.timeout(chatTimeoutMs) })
     assert.equal(response.status, 200, '对话 HTTP 失败')
     const events = (await response.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)) as AssistantEvent)
     assert(!events.some(event => event.type === 'error'), '模型调用未正常完成；请检查协议、model 和 appKey')
@@ -80,7 +82,7 @@ try {
       ['最近七天的用量有什么变化？请给我一张折线图。', 'series', 'line'],
       ['再看看最近七天的整体用量，用指标卡展示。', 'overview', 'cards'],
     ] as const) {
-      const response = await fetch(url + '/api/v1/assistant/chat', { method: 'POST', headers, body: JSON.stringify({ prompt, page: '/analysis' }), signal: AbortSignal.timeout(130_000) })
+      const response = await fetch(url + '/api/v1/assistant/chat', { method: 'POST', headers, body: JSON.stringify({ prompt, page: '/analysis' }), signal: AbortSignal.timeout(chatTimeoutMs) })
       assert.equal(response.status, 200)
       const events = (await response.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)) as AssistantEvent)
       assert(events.some(event => event.type === 'done') && !events.some(event => event.type === 'error'), '自然语言测试未完成：' + kind)

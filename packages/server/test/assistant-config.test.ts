@@ -1,6 +1,6 @@
 /** 配置错误在发请求前失败；密钥仅以环境引用进入 DSH。 */
 import { expect, test } from 'bun:test'
-import { assistantConfigFromEnv, validateAssistantConfig } from '../src/assistant/config.js'
+import { assistantConfigFromEnv, validateAssistantConfig, DEFAULT_ASSISTANT_RUN_TIMEOUT_MS, MAX_ASSISTANT_RUN_TIMEOUT_MS, MIN_ASSISTANT_RUN_TIMEOUT_MS } from '../src/assistant/config.js'
 import { assistantPiProfile } from '../src/assistant/request-profile.js'
 import { AssistantRuntimeError } from '../src/assistant/runtime-error.js'
 test('兼容原 DeepSeek 配置，同时支持自定义 OpenAI 协议，修正完整端点与末尾斜线', () => {
@@ -27,6 +27,16 @@ test('输出预算由部署显式配置，缺省保留原语义，非法或超�
   expect(assistantConfigFromEnv({ ATR_ASSISTANT_MAX_TOKENS: '16384' }, false)?.maxTokens).toBe(16384)
   expect(assistantConfigFromEnv({ ATR_ASSISTANT_MAX_TOKENS: ' 131072 ' }, false)?.maxTokens).toBe(131072)
   for (const value of ['', '0', '-1', '1.5', '1e4', 'Infinity', 'NaN', '131073']) expect(() => assistantConfigFromEnv({ ATR_ASSISTANT_MAX_TOKENS: value }, false)).toThrow('MAX_TOKENS')
+})
+test('每轮时长上限默认十分钟并可配置，非法值在启动前拒绝且不提供关闭上限的写法', () => {
+  expect(DEFAULT_ASSISTANT_RUN_TIMEOUT_MS).toBe(600_000)
+  expect(validateAssistantConfig({ model: '模型' }).runTimeoutMs).toBeUndefined()
+  expect(validateAssistantConfig({ model: '模型', runTimeoutMs: 90_000 }).runTimeoutMs).toBe(90_000)
+  expect(validateAssistantConfig({ model: '模型', runTimeoutMs: MAX_ASSISTANT_RUN_TIMEOUT_MS }).runTimeoutMs).toBe(MAX_ASSISTANT_RUN_TIMEOUT_MS)
+  for (const runTimeoutMs of [MIN_ASSISTANT_RUN_TIMEOUT_MS - 1, 0, -1, 1.5, MAX_ASSISTANT_RUN_TIMEOUT_MS + 1, Infinity, NaN, '600000']) expect(() => validateAssistantConfig({ model: '模型', runTimeoutMs: runTimeoutMs as number })).toThrow('RUN_TIMEOUT')
+  expect(assistantConfigFromEnv({ ATR_ASSISTANT_RUN_TIMEOUT_MS: '600000' }, false)?.runTimeoutMs).toBe(600_000)
+  expect(assistantConfigFromEnv({ ATR_ASSISTANT_RUN_TIMEOUT_MS: ' 90000 ' }, false)?.runTimeoutMs).toBe(90_000)
+  for (const value of ['', '0', '-1', '1.5', '1e5', 'Infinity', 'NaN', '9999', '1800001']) expect(() => assistantConfigFromEnv({ ATR_ASSISTANT_RUN_TIMEOUT_MS: value }, false)).toThrow('RUN_TIMEOUT')
 })
 test('思考档位仅支持经过验证的Qwen型号与Chat协议，不猜测其他模型的私有参数', () => {
   const config = { model: 'qwen3.8-max', protocol: 'openai-completions' as const, baseUrl: 'https://example.test/v1', maxTokens: 16384 }

@@ -7,7 +7,7 @@ import { randomBytes } from 'node:crypto'
 import { preparePortalDatabase } from '@ai-token-report/core/db'
 import type { AssistantEvent, AssistantForm } from '@ai-token-report/shared'
 import { IdentityRepository } from '../src/identity/index.js'
-import { assistantConfigFromEnv, type DshAssistantConfig } from '../src/assistant/config.js'
+import { assistantConfigFromEnv, DEFAULT_ASSISTANT_RUN_TIMEOUT_MS, type DshAssistantConfig } from '../src/assistant/config.js'
 import { createServer } from '../src/index.js'
 
 const keyName = process.env.ATR_ASSISTANT_API_KEY_ENV || (!process.env.ATR_ASSISTANT_PROTOCOL || process.env.ATR_ASSISTANT_PROTOCOL === 'deepseek-messages' ? 'DEEPSEEK_API_KEY' : 'ATR_ASSISTANT_API_KEY')
@@ -19,6 +19,8 @@ let config: DshAssistantConfig
 try { config = assistantConfigFromEnv(process.env, false)! }
 catch { console.error('MANAGEMENT_LIVE_CONFIG_INVALID: 模型服务配置无效；未输出配置值。'); process.exit(2) }
 if (process.argv.includes('--check')) { console.log('MANAGEMENT_LIVE_CONFIG_READY: 配置齐全；没有发送模型请求。'); process.exit(0) }
+// ★ 对话请求的客户端等待跟着服务端每轮上限走；其它只读请求仍是 35 秒。
+const chatTimeoutMs = (config.runTimeoutMs ?? DEFAULT_ASSISTANT_RUN_TIMEOUT_MS) + 20_000
 
 interface Alias { alias_id: string; provider: string; model: string | null; alias: string; scope: string }
 const temporaryRoot = resolve(process.cwd(), '.tmp'), reportDirectory = resolve(process.cwd(), '.artifacts', 'assistant-management-live')
@@ -49,7 +51,7 @@ try {
   const request = async (method: string, path: string, body?: unknown) => {
     const url = new URL(path, origin)
     assert.equal(url.origin, origin)
-    return await fetch(url, { method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(path.endsWith('/chat') ? 130_000 : 35_000) })
+    return await fetch(url, { method, headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' }, ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(path.endsWith('/chat') ? chatTimeoutMs : 35_000) })
   }
   const aliases = async (): Promise<Alias[]> => {
     const response = await request('GET', '/api/v1/admin/provider-aliases')

@@ -8,11 +8,13 @@ import { resolvePeriod } from '@ai-token-report/core'
 import type { AssistantEvent, AssistantResult } from '@ai-token-report/shared'
 import { seedDatabaseIdentity } from '../test/database-fixture.js'
 import { MEMBER_ROLE_ID } from '../src/identity/types.js'
-import { assistantConfigFromEnv } from '../src/assistant/config.js'
+import { assistantConfigFromEnv, DEFAULT_ASSISTANT_RUN_TIMEOUT_MS } from '../src/assistant/config.js'
 import { createServer } from '../src/index.js'
 
 const config = assistantConfigFromEnv(process.env, false)!
 if (!process.env[config.apiKeyEnv!]) throw new Error('未填写模型凭证，未发送请求')
+// ★ 客户端等待跟着服务端每轮上限走：报表/多步用例会超过原来的两分钟。
+const chatTimeoutMs = (config.runTimeoutMs ?? DEFAULT_ASSISTANT_RUN_TIMEOUT_MS) + 20_000
 const root = await mkdtemp(join(tmpdir(), 'atr-assistant-eval-'))
 const dbPath = join(root, 'portal.sqlite'), adminKey = randomUUID(), personKey = randomUUID(), otherKey = randomUUID()
 const identity = await seedDatabaseIdentity({ sqlitePath: dbPath }, [
@@ -71,7 +73,7 @@ try {
     let buffer = '', failure = '', text = '', results: AssistantResult[] = []
     const parent = item.reuse ? sessions.get(item.reuse) : undefined
     try {
-      const response = await fetch(server.url + '/api/v1/assistant/chat', { method: 'POST', headers: headers(item.key), body: JSON.stringify({ prompt: item.prompt, page: '/records', ...(parent ? { session_id: parent.id } : {}) }), signal: AbortSignal.timeout(125_000) })
+      const response = await fetch(server.url + '/api/v1/assistant/chat', { method: 'POST', headers: headers(item.key), body: JSON.stringify({ prompt: item.prompt, page: '/records', ...(parent ? { session_id: parent.id } : {}) }), signal: AbortSignal.timeout(chatTimeoutMs) })
       assert.equal(response.status, 200)
       const reader = response.body!.getReader(), decoder = new TextDecoder()
       while (true) {

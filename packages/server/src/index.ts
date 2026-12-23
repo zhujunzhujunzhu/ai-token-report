@@ -334,7 +334,7 @@ export async function createHandlerFor(options: ServerOptions = {}): Promise<Han
   const assistantConfig = options.assistant ?? assistantConfigFromEnv()
   const assistantRoute = identityStore ? new AssistantRoute(identityStore,
     assistantStore,
-    options.assistantEngine ?? (assistantConfig ? new DshAssistantEngine(statsRoute, assistantConfig, assistantServices) : undefined), assistantServices) : undefined
+    options.assistantEngine ?? (assistantConfig ? new DshAssistantEngine(statsRoute, assistantConfig, assistantServices) : undefined), assistantServices, assistantConfig?.runTimeoutMs) : undefined
 
   // 人员管理与上报共用同一个身份仓储和数据库事务边界。
 

@@ -13,7 +13,19 @@ import type { ResolvedCustomSkill } from './assistant/skills.js'
 import { validateAssistantFormContext } from './assistant/form-context.js'
 import { validateAssistantPageContext } from './assistant/page-context.js'
 import { AssistantPageBridge } from './assistant/page-bridge.js'
+import { DEFAULT_ASSISTANT_RUN_TIMEOUT_MS } from './assistant/config.js'
 import { identitySnapshotHash } from './identity/repository.js'
+
+/**
+ * 每轮时长上限的文案：说清**这一轮实际生效的上限**，不能写死「两分钟」。
+ * 支持秒级配置（如 90 秒）时也要准确，所以分钟不是整分钟时补上秒。
+ */
+export function assistantRunLimitText(timeoutMs: number): string {
+  const seconds = Math.max(1, Math.round(timeoutMs / 1000))
+  if (seconds < 60) return `${seconds} 秒`
+  const minutes = Math.floor(seconds / 60), remainder = seconds % 60
+  return remainder ? `${minutes} 分 ${remainder} 秒` : `${minutes} 分钟`
+}
 
 interface ActiveRun {
   memberId: string
@@ -36,7 +48,7 @@ export class AssistantRoute {
   private controllers = new Set<AbortController>()
   private tasks = new Set<Promise<void>>()
   private cleanup: ReturnType<typeof setInterval> | undefined
-  constructor(private identity: IdentityRepository, readonly store: AssistantStore, private engine?: AssistantEngine, private services: AssistantServices = {}) {
+  constructor(private identity: IdentityRepository, readonly store: AssistantStore, private engine?: AssistantEngine, private services: AssistantServices = {}, private runTimeoutMs: number = DEFAULT_ASSISTANT_RUN_TIMEOUT_MS) {
     if (engine && store.retentionDays !== null) {
       const prune = () => { void store.prune(this.activeMembers).catch(() => console.warn('[assistant] 过期会话清理失败')) }
       prune()
@@ -279,7 +291,9 @@ export class AssistantRoute {
           const heartbeat = setInterval(() => {
             if (!disconnected) try { sink.enqueue(encoder.encode(': heartbeat\n\n')) } catch { disconnected = true; controller.abort() }
           }, 15_000)
-          const timeout = setTimeout(abort, 120_000)
+          // ★ 上限来自部署配置（默认 10 分钟）；`timedOut` 让终止文案能区分「超过上限」与用户停止。
+          let timedOut = false
+          const timeout = setTimeout(() => { timedOut = true; abort() }, this.runTimeoutMs)
           let completed = false
           const authorizeRun = async () => {
             const current = await authorizeDatabase(this.identity, auth, 'stats:read', { unregistered: '服务端尚未初始化人员', missingToken: '请先登录' })
@@ -307,8 +321,8 @@ export class AssistantRoute {
               completed = true
             } catch (err) {
               // ★ 终止分类足够定位输出截断；原始模型错误可能含凭证、正文或思考，不能直接写日志。
-              console.warn('[assistant] 对话未完成', { member_id: memberId, session_id: detail.session.session_id, error: err instanceof Error ? err.name : 'Unknown', ...(err instanceof AssistantRuntimeError ? { code: err.code, reason_kind: err.reasonKind } : {}), aborted: controller.signal.aborted })
-              emit({ type: 'error', reason: err instanceof IdentityError ? err.message : controller.signal.aborted ? '对话已停止或超过两分钟，请重试' : err instanceof AssistantRuntimeError ? err.publicMessage : 'DSH 助手运行失败，请管理员检查模型配置与服务日志' })
+              console.warn('[assistant] 对话未完成', { member_id: memberId, session_id: detail.session.session_id, error: err instanceof Error ? err.name : 'Unknown', ...(err instanceof AssistantRuntimeError ? { code: err.code, reason_kind: err.reasonKind } : {}), aborted: controller.signal.aborted, timed_out: timedOut })
+              emit({ type: 'error', reason: err instanceof IdentityError ? err.message : timedOut ? `本轮对话超过 ${assistantRunLimitText(this.runTimeoutMs)}上限，已自动停止；请缩小范围或分批提问后重试` : controller.signal.aborted ? '对话已停止' : err instanceof AssistantRuntimeError ? err.publicMessage : 'DSH 助手运行失败，请管理员检查模型配置与服务日志' })
             } finally {
               run.submitSteering = undefined
               clearInterval(heartbeat); clearTimeout(timeout)
