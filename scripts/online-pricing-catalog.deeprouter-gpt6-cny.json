@@ -1,0 +1,95 @@
+{
+  "_comment": [
+    "DeepRouter 的 GPT-6 系列：人民币（¥1=$1），单位「人民币 / 百万 token」。",
+    "2026-12-23 读自 https://www.deeprouter.top/api/pricing 的 billing_expr 与 group_ratio。",
+    "只收 ≤272K 上下文的 0_272k 标准档（平台没有上下文长度维度）：",
+    "  输入 → p；输出 → c；缓存读 → cr；缓存写 → cc（GPT 30 分钟缓存写档）。",
+    "DeepRouter 的 default 分组倍率为 1；Codex 分组（OpenAI官Key+Pro号池）倍率为 0.5，",
+    "  所以下列四类单价 = 公开价目的标准档 × 0.5。",
+    "缓存写另有 12 小时档 cc12h（平台只有一列 cacheWrite，无法区分）；",
+    "gpt-6.3-astra 还有音频输入附加项 ai * 8，也不在本平台四列单价维度内。",
+    "按本次指定上架 DeepRouter 已公开的全部 8 个 GPT-6 型号，包括线上暂无用量的 gpt-6-sol 与 gpt-6-luna。",
+    "gpt-6-sol 在 Codex 0.5× 分组；gpt-6-luna 不在（公开分组为 Azure 2.5× 与 Officially 4.5×），其 0.5× 为指定折算。",
+    "gpt-6-luna 的缓存写 0.125×0.5=0.0625 无法用整数微元精确表示，落库会四舍五入成 0.063 元/百万（63 微元/千）。",
+    "gpt-6.1-terra 不在 Codex 分组（公开分组最低为 GPT-Mix 0.2×），这里的 0.5× 是按本次指定折算，",
+    "  已在其 note 标注 ★近似；gpt-6-luna 的 note 也标注 ★近似。",
+    "gpt-6-astra 原来落 * 基础价（官方 1×）；这条 deeprouter 专属价会覆盖它，使历史与后续都按 0.5× 计。"
+  ],
+  "asOf": "2026-12-23",
+  "source": "https://www.deeprouter.top/api/pricing (billing_expr + group_ratio)",
+  "currency": "CNY",
+  "rows": [
+    {
+      "provider": "deeprouter",
+      "model": "gpt-6-astra",
+      "input": 5.0,
+      "output": 25.0,
+      "cacheRead": 0.5,
+      "cacheWrite": 6.25,
+      "note": "DeepRouter 公开价目（2026-12-23，deeprouter.top/api/pricing）≤272K 标准档 ×0.5（Codex 分组倍率）；人民币 ¥1=$1；缓存写取 30m 档，12h 档平台无法区分；专属价覆盖原 * 基础价"
+    },
+    {
+      "provider": "deeprouter",
+      "model": "gpt-6.1-sol",
+      "input": 1.0,
+      "output": 5.0,
+      "cacheRead": 0.05,
+      "cacheWrite": 1.25,
+      "note": "DeepRouter 公开价目（2026-12-23，deeprouter.top/api/pricing）≤272K 标准档 ×0.5（Codex 分组倍率）；人民币 ¥1=$1；缓存写取 30m 档，12h 档平台无法区分"
+    },
+    {
+      "provider": "deeprouter",
+      "model": "gpt-6.1-terra",
+      "input": 0.5,
+      "output": 2.5,
+      "cacheRead": 0.025,
+      "cacheWrite": 0.625,
+      "note": "★近似：按指定 0.5× 折算 DeepRouter 公开价目（2026-12-23，deeprouter.top/api/pricing）≤272K 标准档；该型号不在 0.5× Codex 分组；人民币 ¥1=$1；缓存写取 30m 档，12h 档平台无法区分"
+    },
+    {
+      "provider": "deeprouter",
+      "model": "gpt-6-sol",
+      "input": 1.0,
+      "output": 5.0,
+      "cacheRead": 0.1,
+      "cacheWrite": 1.25,
+      "note": "DeepRouter 公开价目（2026-12-23，deeprouter.top/api/pricing）≤272K 标准档 ×0.5（Codex 分组倍率）；人民币 ¥1=$1；缓存写取 30m 档，12h 档平台无法区分"
+    },
+    {
+      "provider": "deeprouter",
+      "model": "gpt-6-luna",
+      "input": 0.05,
+      "output": 0.25,
+      "cacheRead": 0.005,
+      "cacheWrite": 0.0625,
+      "note": "★近似：按指定 0.5× 折算 DeepRouter 公开价目（2026-12-23，deeprouter.top/api/pricing）≤272K 标准档；该型号不在 0.5× Codex 分组；人民币 ¥1=$1；缓存写 0.0625 四舍五入存为 0.063；30m 档，12h 无法区分"
+    },
+    {
+      "provider": "deeprouter",
+      "model": "gpt-6.2-astra",
+      "input": 4.0,
+      "output": 20.0,
+      "cacheRead": 0.2,
+      "cacheWrite": 5.0,
+      "note": "DeepRouter 公开价目（2026-12-23，deeprouter.top/api/pricing）≤272K 标准档 ×0.5（Codex 分组倍率）；人民币 ¥1=$1；缓存写取 30m 档，12h 档平台无法区分"
+    },
+    {
+      "provider": "deeprouter",
+      "model": "gpt-6.2-sol",
+      "input": 1.0,
+      "output": 5.0,
+      "cacheRead": 0.05,
+      "cacheWrite": 1.25,
+      "note": "DeepRouter 公开价目（2026-12-23，deeprouter.top/api/pricing）≤272K 标准档 ×0.5（Codex 分组倍率）；人民币 ¥1=$1；缓存写取 30m 档，12h 档平台无法区分"
+    },
+    {
+      "provider": "deeprouter",
+      "model": "gpt-6.3-astra",
+      "input": 4.0,
+      "output": 20.0,
+      "cacheRead": 0.2,
+      "cacheWrite": 5.0,
+      "note": "DeepRouter 公开价目（2026-12-23，deeprouter.top/api/pricing）≤272K 标准档 ×0.5（Codex 分组倍率）；人民币 ¥1=$1；缓存写取 30m 档，12h 档平台无法区分；音频输入附加项未建模"
+    }
+  ]
+}
