@@ -31,6 +31,7 @@ import {
   newCustomProviders,
   providerFilterOptions,
   userLabel,
+  type BreakdownTab,
   type MemberFilterOption,
   type ProviderFilterOption,
 } from '../types/portal.js'
@@ -98,7 +99,9 @@ export interface UserDetail {
   label?: string
   overview: OverviewResponse | null
   series: SeriesResponse | null
-  models: BreakdownRow[]
+  /** 当前选中的分布维度；新打开一位成员时从「厂商 / 模型」开始。 */
+  breakdownBy: BreakdownTab
+  breakdown: BreakdownRow[]
 }
 export const PAGE_SIZE = 20
 const initialFilters = (): DashboardFilters => ({
@@ -285,6 +288,11 @@ export const useDashboardStore = defineStore('portal-dashboard', () => {
   const fetchedAt = ref<number | null>(null)
   const detail = ref<UserDetail | null>(null)
   const detailLoading = ref(false)
+  /**
+   * 只在切换分布页签时置真：这张表要重新向服务端取数，抽屉的概览与趋势
+   * 不动，所以不能复用整屏骨架屏 `detailLoading`。
+   */
+  const detailBreakdownLoading = ref(false)
   const detailError = ref<string | null>(null)
   const granularity = computed(() =>
     bucketFor(filters.value.period, buildFilter(filters.value).span),
@@ -420,6 +428,7 @@ export const useDashboardStore = defineStore('portal-dashboard', () => {
     detailPending = false
     detail.value = null
     detailLoading.value = false
+    detailBreakdownLoading.value = false
     detailError.value = null
   }
   function handleFailure(result: { status: number; error: string }): void {
@@ -766,7 +775,9 @@ export const useDashboardStore = defineStore('portal-dashboard', () => {
   async function openUser(userId: string, background = false): Promise<void> {
     const built = buildFilter(filters.value)
     if (!session.signedIn || built.error) return
-    if (background && detailPending) return
+    // 后台刷新不能与另一轮后台刷新或正在切换的分布页签重叠：
+    // 两边各自带着请求时的维度快照，旧响应回来会把刚选中的页签盖回去。
+    if (background && (detailPending || detailBreakdownLoading.value)) return
     const seq = ++detailSeq
     const generation = session.generation
     const candidate = userOptions.value.find((row) => row.key === userId)
@@ -774,17 +785,24 @@ export const useDashboardStore = defineStore('portal-dashboard', () => {
     // 归属键：宁可让人看见一个 UUID，也不要把抽屉标题显示成空白。
     const label = candidate?.label ?? userLabel(userId)
     // 后台刷新保留已展示的数据，避免每五秒闪回骨架屏。
+    // ★ 也保留使用者选中的分布维度；新打开一位成员时才回到默认页签。
+    const breakdownBy: BreakdownTab = background && detail.value
+      ? detail.value.breakdownBy
+      : 'provider-model'
     if (!background) {
-      detail.value = { userId, label, overview: null, series: null, models: [] }
+      detail.value = { userId, label, overview: null, series: null, breakdownBy, breakdown: [] }
       detailLoading.value = true
     }
+    // 这次整份详情请求取代此前在途的分布切换：旧请求的序号已经对不上，
+    // 它的加载态也必须在这里收掉，否则那张表会永远停在「正在加载」。
+    detailBreakdownLoading.value = false
     detailPending = true
     detailError.value = null
     const filter = { ...built.filter, users: [userId] }
     const [ov, se, bd] = await Promise.all([
       fetchOverview(filter),
       fetchSeries(filter, granularity.value),
-      fetchBreakdown(filter, 'provider-model'),
+      fetchBreakdown(filter, breakdownBy),
     ])
     if (seq !== detailSeq || generation !== session.generation) return
     detailPending = false
@@ -802,8 +820,42 @@ export const useDashboardStore = defineStore('portal-dashboard', () => {
         label,
         overview: ov.data,
         series: se.data,
-        models: bd.data.rows,
+        breakdownBy,
+        breakdown: bd.data.rows,
       }
+  }
+
+  /**
+   * 切换人员详情里的分布维度。
+   *
+   * ★ 只重取这张分布表：概览、趋势与维度无关，切页签不该让整张抽屉回到骨架屏。
+   * ★ 每次切换都递增 `detailSeq`：连点几个页签时只接受最后一次的响应；
+   *   也顺带作废一轮在途的后台整份刷新（它带的是旧维度）。
+   * ⚠️ 先清空旧行再请求：新页签下留着上一维度的行，看起来就像切换没生效。
+   */
+  async function setDetailBreakdown(value: BreakdownTab): Promise<void> {
+    const current = detail.value
+    if (!current || current.breakdownBy === value || detailLoading.value) return
+    const built = buildFilter(filters.value)
+    if (!session.signedIn || built.error) return
+    const seq = ++detailSeq
+    const generation = session.generation
+    // 被作废的后台刷新不会再把它的防重入锁解开，这里必须先收掉。
+    detailPending = false
+    detail.value = { ...current, breakdownBy: value, breakdown: [] }
+    detailBreakdownLoading.value = true
+    detailError.value = null
+    const filter = { ...built.filter, users: [current.userId] }
+    const result = await fetchBreakdown(filter, value)
+    if (seq !== detailSeq || generation !== session.generation) return
+    detailBreakdownLoading.value = false
+    if (!result.ok) {
+      if (result.status === 401) handleFailure(result)
+      else detailError.value = result.error
+      return
+    }
+    if (!detail.value || detail.value.breakdownBy !== value) return
+    detail.value = { ...detail.value, breakdown: result.data.rows }
   }
 
   watch(
@@ -873,6 +925,7 @@ export const useDashboardStore = defineStore('portal-dashboard', () => {
     fetchedAt,
     detail,
     detailLoading,
+    detailBreakdownLoading,
     detailError,
     granularity,
     dirty,
@@ -887,6 +940,7 @@ export const useDashboardStore = defineStore('portal-dashboard', () => {
     activate,
     deactivate,
     openUser,
+    setDetailBreakdown,
     closeUser,
   }
 })

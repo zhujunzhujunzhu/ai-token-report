@@ -4,7 +4,13 @@ import { createPinia, disposePinia, setActivePinia, type Pinia } from 'pinia'
 import { useSessionStore } from '../src/stores/session.js'
 import { buildFilter, useDashboardStore } from '../src/stores/dashboard.js'
 import { useMembersStore } from '../src/stores/members.js'
-import { periodReadyForQuery } from '../src/types/portal.js'
+import {
+  BREAKDOWN_TABS,
+  breakdownColumnLabel,
+  breakdownRowLabelOf,
+  periodReadyForQuery,
+} from '../src/types/portal.js'
+import type { BreakdownRow } from '@ai-token-report/shared'
 import { assistantDashboardFilters } from '../src/utils/assistantNavigation.js'
 import { createGroup, issueMember, updateMember, updateRoles } from '../src/api/admin.js'
 
@@ -371,6 +377,132 @@ describe('统计状态', () => {
     await pending
     expect(dashboard.detail).toBeNull()
     expect(dashboard.detailLoading).toBe(false)
+  })
+  test('人员详情复用分析页的完整等值维度，来源按展示名而不是原始枚举值呈现', () => {
+    expect(BREAKDOWN_TABS.map((tab) => tab.value)).toEqual([
+      'provider-model',
+      'model',
+      'provider',
+      'source',
+      'project',
+    ])
+    expect(breakdownColumnLabel('source')).toBe('来源')
+    expect(breakdownColumnLabel('project')).toBe('维度')
+    const sourceRow = { key: 'codex' } as BreakdownRow
+    expect(breakdownRowLabelOf('source')?.(sourceRow)).toBe('Codex')
+    expect(breakdownRowLabelOf('project')).toBeUndefined()
+  })
+  test('人员详情的分布维度可切换，只重取分布并沿用当前详情筛选与页面已选维度', async () => {
+    signIn('admin')
+    const requests: URL[] = []
+    const rowOf = (key: string) => ({
+      key,
+      totalTokens: 7,
+      inputTokens: 2,
+      outputTokens: 1,
+      cacheReadTokens: 3,
+      cacheWriteTokens: 1,
+      calls: 1,
+      cacheHitRate: 0.6,
+    })
+    respond((raw) => {
+      const url = new URL(raw, 'http://test')
+      requests.push(url)
+      if (url.pathname.endsWith('/overview')) return json(overview)
+      if (url.pathname.endsWith('/series')) return json({ bucket: 'day', points: [] })
+      if (url.pathname.endsWith('/breakdown'))
+        return json({ by: url.searchParams.get('by'), rows: [rowOf(`${url.searchParams.get('by')}:row`)] })
+      return json({ rows: [] })
+    })
+    const dashboard = useDashboardStore()
+    await dashboard.activate('overview')
+    await dashboard.applyFilters({
+      ...dashboard.filters,
+      period: 'last30d',
+      providers: ['dashscope'],
+      sources: ['codex'],
+      model: 'qwen',
+    })
+    requests.length = 0
+    await dashboard.openUser('member-a')
+    expect(dashboard.detail?.breakdownBy).toBe('provider-model')
+    expect(dashboard.detail?.breakdown.map((row) => row.key)).toEqual(['provider-model:row'])
+    const breakdownRequests = (): URL[] =>
+      requests.filter((url) => url.pathname.endsWith('/breakdown'))
+    expect(breakdownRequests()).toHaveLength(1)
+    expect(breakdownRequests()[0]?.searchParams.get('by')).toBe('provider-model')
+    expect(breakdownRequests()[0]?.searchParams.get('member_id')).toBe('member-a')
+    expect(breakdownRequests()[0]?.searchParams.get('provider')).toBe('dashscope')
+    expect(breakdownRequests()[0]?.searchParams.get('source')).toBe('codex')
+    expect(breakdownRequests()[0]?.searchParams.get('model')).toBe('qwen')
+    expect(breakdownRequests()[0]?.searchParams.get('period')).toBe('last30d')
+    const before = requests.length
+    await dashboard.setDetailBreakdown('project')
+    // 切换页签只发一条分布请求：概览与趋势不受维度切换影响。
+    expect(requests.length - before).toBe(1)
+    expect(requests.at(-1)?.searchParams.get('by')).toBe('project')
+    expect(requests.at(-1)?.searchParams.get('member_id')).toBe('member-a')
+    expect(requests.at(-1)?.searchParams.get('provider')).toBe('dashscope')
+    expect(dashboard.detail?.breakdownBy).toBe('project')
+    expect(dashboard.detail?.breakdown.map((row) => row.key)).toEqual(['project:row'])
+    expect(dashboard.detail?.overview?.totalTokens).toBe(overview.totalTokens)
+    await dashboard.setDetailBreakdown('source')
+    expect(dashboard.detail?.breakdownBy).toBe('source')
+    expect(requests.at(-1)?.searchParams.get('by')).toBe('source')
+    expect(dashboard.detail?.breakdown.map((row) => row.key)).toEqual(['source:row'])
+    // 后台刷新沿用使用者刚刚选中的页签，不能把人悄悄弹回「厂商 / 模型」。
+    await dashboard.openUser('member-a', true)
+    expect(requests.at(-1)?.pathname.endsWith('/breakdown')).toBe(true)
+    expect(requests.at(-1)?.searchParams.get('by')).toBe('source')
+    expect(dashboard.detail?.breakdownBy).toBe('source')
+    expect(dashboard.detail?.breakdown.map((row) => row.key)).toEqual(['source:row'])
+  })
+  test('人员详情连点分布页签只接受最后一次响应，关闭后拒绝迟到的分布结果', async () => {
+    signIn()
+    const waiting = new Map<string, ReturnType<typeof deferred<Response>>>()
+    respond((raw) => {
+      const url = new URL(raw, 'http://test')
+      if (url.pathname.endsWith('/overview')) return json(overview)
+      if (url.pathname.endsWith('/series')) return json({ bucket: 'day', points: [] })
+      if (url.pathname.endsWith('/breakdown')) {
+        const by = url.searchParams.get('by') ?? ''
+        if (by === 'provider-model')
+          return json({ by, rows: [{ key: 'default', totalTokens: 1 }] })
+        const pending = deferred<Response>()
+        waiting.set(by, pending)
+        return pending.promise
+      }
+      return json({ rows: [] })
+    })
+    const dashboard = useDashboardStore()
+    await dashboard.openUser('member-a')
+    const source = dashboard.setDetailBreakdown('source')
+    expect(dashboard.detailBreakdownLoading).toBe(true)
+    expect(dashboard.detail?.breakdown).toEqual([])
+    const project = dashboard.setDetailBreakdown('project')
+    waiting.get('project')!.resolve(
+      json({ by: 'project', rows: [{ key: 'project-fresh', totalTokens: 2 }] }),
+    )
+    await project
+    expect(dashboard.detailBreakdownLoading).toBe(false)
+    expect(dashboard.detail?.breakdown.map((row) => row.key)).toEqual(['project-fresh'])
+    waiting.get('source')!.resolve(
+      json({ by: 'source', rows: [{ key: 'source-stale', totalTokens: 3 }] }),
+    )
+    await source
+    expect(dashboard.detail?.breakdownBy).toBe('project')
+    expect(dashboard.detail?.breakdown.map((row) => row.key)).toEqual(['project-fresh'])
+    expect(dashboard.detailBreakdownLoading).toBe(false)
+    const model = dashboard.setDetailBreakdown('model')
+    dashboard.closeUser()
+    expect(dashboard.detail).toBeNull()
+    expect(dashboard.detailBreakdownLoading).toBe(false)
+    waiting.get('model')!.resolve(
+      json({ by: 'model', rows: [{ key: 'model-stale', totalTokens: 4 }] }),
+    )
+    await model
+    expect(dashboard.detail).toBeNull()
+    expect(dashboard.detailBreakdownLoading).toBe(false)
   })
   test('候选不含人员筛选；分页只取当前页面所需接口', async () => {
     signIn('admin')

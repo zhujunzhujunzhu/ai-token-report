@@ -74,7 +74,9 @@ export const TIME_RANGES: TimeRangeOption[] = [
  *   会让人以为它们可以相加。分组排行在总览里单独成块并附口径说明，
  *   `GroupBy` 里的 `'group'`（协议已定义）由那里使用。
  */
-export const BREAKDOWN_TABS: { value: GroupBy; label: string }[] = [
+export type BreakdownTab = 'provider-model' | 'model' | 'provider' | 'source' | 'project'
+
+export const BREAKDOWN_TABS: { value: BreakdownTab; label: string }[] = [
   { value: 'provider-model', label: '厂商 / 模型' },
   { value: 'model', label: '模型' },
   { value: 'provider', label: '厂商' },
@@ -105,6 +107,29 @@ export const SOURCE_LABELS: Record<string, string> = {
 /** 来源原值 → 展示名（未知值原样返回）。 */
 export function sourceLabel(value: string): string {
   return SOURCE_LABELS[value] ?? value
+}
+
+/**
+ * 分布表第一列的表头。
+ *
+ * ★ 分析页与人员详情抽屉共用这一份：来源维度显示「来源」，其余统一「维度」。
+ *   两边各写一次判断，早晚会出现一边写「来源」、另一边还叫「维度」。
+ */
+export function breakdownColumnLabel(by: GroupBy): string {
+  return by === 'source' ? '来源' : '维度'
+}
+
+/**
+ * 分布表第一列的行名展示函数。
+ *
+ * ★ `by=source` 的键是受控枚举原值（`dsh` / `codex` / …），只为展示翻成
+ *   `DSH` / `Codex`；筛选与查询用的始终是原值。其余维度（供应商 / 模型 / 项目）
+ *   的键是数据里的名字，供应商展示名已经由服务端归一化好，页面不再改名。
+ * ⚠️ 认不出来的来源原样显示，不能显示成「其他」——那会把两台不同的客户端
+ *   （例如服务端还没认识的新来源）混成同一个。
+ */
+export function breakdownRowLabelOf(by: GroupBy): ((row: BreakdownRow) => string) | undefined {
+  return by === 'source' ? (row) => sourceLabel(row.key) : undefined
 }
 
 /** 明细表的列定义。 */
